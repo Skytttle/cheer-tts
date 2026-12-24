@@ -1,0 +1,4 @@
+# Your settings, ElevenLabs key and uploaded images live here. Never commit it.
+data/
+node_modules/
+.claude/

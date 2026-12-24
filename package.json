@@ -1,0 +1,15 @@
+{
+  "name": "chat-puppets",
+  "version": "1.0.0",
+  "description": "Twitch TTS bot: pick viewers from chat and let them talk on stream with ElevenLabs or Speaker.bot voices.",
+  "type": "module",
+  "private": true,
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test \"test/*.test.js\""
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

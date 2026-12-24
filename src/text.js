@@ -1,0 +1,127 @@
+// Turns a raw chat message into something safe and pleasant to read aloud.
+
+// Each style works three ways, depending on what the voice can do:
+//   tag      - acted out by ElevenLabs v3/v4 models, e.g. "[whispering] hello"
+//   settings - approximated on older ElevenLabs models by changing the voice sliders
+//   pitch/rate - approximated on the free built-in voices
+export const STYLES = {
+  angry: { label: 'Angry', tag: 'angry', settings: { stability: 0.25, style: 0.7, speed: 1.1 }, pitch: 0.7, rate: 1.15 },
+  cheerful: { label: 'Cheerful', tag: 'cheerful', settings: { stability: 0.35, style: 0.5, speed: 1.05 }, pitch: 1.3, rate: 1.1 },
+  crying: { label: 'Crying', tag: 'crying', settings: { stability: 0.2, style: 0.6, speed: 0.85 }, pitch: 1.4, rate: 0.8 },
+  excited: { label: 'Excited', tag: 'excited', settings: { stability: 0.25, style: 0.7, speed: 1.15 }, pitch: 1.4, rate: 1.3 },
+  hopeful: { label: 'Hopeful', tag: 'hopeful', settings: { stability: 0.45, style: 0.35, speed: 1 }, pitch: 1.15, rate: 1 },
+  laughing: { label: 'Laughing', tag: 'laughing', settings: { stability: 0.2, style: 0.7, speed: 1.05 }, pitch: 1.35, rate: 1.1 },
+  sad: { label: 'Sad', tag: 'sad', settings: { stability: 0.5, style: 0.4, speed: 0.85 }, pitch: 0.75, rate: 0.75 },
+  sarcastic: { label: 'Sarcastic', tag: 'sarcastic', settings: { stability: 0.35, style: 0.6, speed: 0.95 }, pitch: 0.9, rate: 0.9 },
+  shouting: { label: 'Shouting', tag: 'shouting', settings: { stability: 0.15, style: 0.9, speed: 1.1 }, pitch: 1.1, rate: 1.2 },
+  singing: { label: 'Singing', tag: 'sings', settings: { stability: 0.2, style: 0.8, speed: 0.9 }, pitch: 1.5, rate: 0.8 },
+  terrified: { label: 'Terrified', tag: 'terrified', settings: { stability: 0.15, style: 0.8, speed: 1.15 }, pitch: 1.7, rate: 1.35 },
+  unfriendly: { label: 'Unfriendly', tag: 'annoyed', settings: { stability: 0.5, style: 0.4, speed: 0.95 }, pitch: 0.8, rate: 0.95 },
+  whispering: { label: 'Whispering', tag: 'whispering', settings: { stability: 0.6, style: 0.2, speed: 0.85 }, pitch: 0.6, rate: 0.8 },
+};
+
+const STYLE_ALIASES = {
+  cry: 'crying', happy: 'cheerful', laugh: 'laughing', mad: 'angry', scared: 'terrified',
+  shout: 'shouting', sing: 'singing', whisper: 'whispering', yell: 'shouting', yelling: 'shouting',
+};
+
+const STYLE_NAMES = Object.keys(STYLES);
+
+/** "shout" -> "shouting", "random" -> any real style, unknown -> null. */
+export function resolveStyle(name, random = Math.random) {
+  const key = String(name ?? '').trim().toLowerCase();
+  if (key === 'random') return STYLE_NAMES[Math.floor(random() * STYLE_NAMES.length)];
+  if (Object.hasOwn(STYLES, key)) return key;
+  if (Object.hasOwn(STYLE_ALIASES, key)) return STYLE_ALIASES[key];
+  return null;
+}
+
+const URL_PATTERN =
+  /(?:\bhttps?:\/\/|\bwww\.)\S+|\b(?:[a-z0-9-]+\.)+(?:com|net|org|gg|tv|io|co|ly|me|xyz|ru|live|link|be|app|dev|info|shop)\b(?:\/\S*)?/gi;
+
+/** Twitch gives emote positions counted in whole characters, so emoji must count as one. */
+export function removeEmotes(text, emotesTag) {
+  if (!emotesTag) return text;
+  const chars = Array.from(text);
+  for (const entry of emotesTag.split('/')) {
+    const ranges = entry.split(':')[1];
+    if (!ranges) continue;
+    for (const range of ranges.split(',')) {
+      const [start, end] = range.split('-').map(Number);
+      if (!Number.isInteger(start) || !Number.isInteger(end)) continue;
+      for (let i = start; i <= end && i < chars.length; i++) chars[i] = '';
+    }
+  }
+  return chars.join('');
+}
+
+function shorten(text, maxLength) {
+  const chars = Array.from(text);
+  if (chars.length <= maxLength) return text;
+  const cut = chars.slice(0, maxLength).join('');
+  const lastSpace = cut.lastIndexOf(' ');
+  return (lastSpace > maxLength * 0.6 ? cut.slice(0, lastSpace) : cut).trim();
+}
+
+/**
+ * @returns {{ style: string|null, text: string }|null} null when nothing is left to say.
+ *   `text` may still contain [tags] when allowTags is on.
+ */
+export function prepareMessage(raw, { emotes = '', stripEmotes = true, maxLength = 200, allowTags = false, random } = {}) {
+  let text = stripEmotes ? removeEmotes(raw, emotes) : raw;
+  text = text
+    .replace(/[\p{Cc}\p{Cf}\p{Co}\p{Cn}]/gu, (c) => (c === '\u200d' ? c : ' '))
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  let style = null;
+  const prefix = text.match(/^\(\s*([a-z]+)\s*\)\s*/i);
+  if (prefix) {
+    style = resolveStyle(prefix[1], random);
+    if (style) text = text.slice(prefix[0].length);
+  }
+
+  text = text.replace(URL_PATTERN, ' ').replace(/[<>{}]/g, ' ');
+  text = allowTags
+    ? text.replace(/\[(?![a-z][a-z ,'-]{0,38}\])|(?<!\[[a-z ,'-]{1,39})\]/gi, ' ')
+    : text.replace(/\[[^\]]*\]/g, ' ').replace(/[[\]]/g, ' ');
+  text = text
+    .replace(/(.)\1{4,}/gu, '$1$1$1') // "aaaaaaaaaa" -> "aaa"
+    .replace(/\s+/g, ' ')
+    .trim();
+  text = shorten(text, maxLength);
+
+  if (!/[\p{L}\p{N}\p{Extended_Pictographic}?!]/u.test(text)) return null;
+  return { style, text };
+}
+
+/** For voices that would read "[laughs]" out loud as a word. */
+export function stripTags(text) {
+  return text.replace(/\[[^\]]*\]/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+const LEET = { 0: 'o', 1: 'i', 3: 'e', 4: 'a', 5: 's', 7: 't', '@': 'a', $: 's', '!': 'i' };
+const fold = (s) => s.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase();
+// Only words that also contain letters, so "455" stays a number. A "!" counts only mid-word.
+const unleet = (s) =>
+  s.replace(/\S+/g, (word) => (/[a-z]/.test(word) ? word.replace(/[013457@$]|!(?=[a-z])/g, (c) => LEET[c]) : word));
+const escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/** Whole-word match that also catches accents, l33t spelling and streeetched letters. */
+export function containsBlockedWord(text, words) {
+  const plain = fold(text);
+  const versions = [plain, unleet(plain)];
+  return words.some((entry) => {
+    const word = fold(entry).trim();
+    if (!word) return false;
+    // Each letter may repeat, but never fewer times than in the word itself.
+    const letters = word.replace(/(.)\1*/gu, (run, c) => `(?:${escapeRegExp(c)}){${Array.from(run).length},}`);
+    const pattern = new RegExp(`(?<![\\p{L}\\p{N}])${letters}(?![\\p{L}\\p{N}])`, 'u');
+    return versions.some((version) => pattern.test(version));
+  });
+}
+
+/** Rough speaking time, used when the voice app doesn't tell us how long it will talk. */
+export function estimateSpeechMs(text) {
+  return Math.max(1200, 500 + Array.from(text).length * 68);
+}

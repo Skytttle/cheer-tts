@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chat Puppets</title>
+<link rel="icon" href="/icon.svg">
+<link rel="stylesheet" href="/dashboard.css">
+</head>
+<body>
+<header class="bar">
+  <h1>Chat Puppets</h1>
+  <ul class="statuses" id="statuses"></ul>
+  <div class="transport">
+    <button id="pickAll" class="primary">Pick everyone</button>
+    <button id="pause">Pause</button>
+    <button id="skip">Skip</button>
+    <button id="clear">Clear queue</button>
+    <button id="openSettings">Settings</button>
+  </div>
+</header>
+
+<p class="notice" id="notice" role="status" hidden></p>
+
+<main>
+  <section class="booth" id="booth" aria-label="Players"></section>
+  <div class="slot-count">
+    <button id="addSlot">Add a player</button>
+    <button id="removeSlot">Remove last player</button>
+  </div>
+
+  <div class="lower">
+    <section>
+      <h2>Up next</h2>
+      <ol class="queue" id="queue"></ol>
+    </section>
+    <section>
+      <h2>Try it without going live</h2>
+      <p class="help">Sends a pretend chat message to the bot. Type a keyword like <code>!player1</code> to join, then pick that viewer and send a message.</p>
+      <form id="testChat" class="test-chat">
+        <label>Username <input name="name" value="test_viewer" maxlength="25" autocomplete="off"></label>
+        <label>Message <input name="text" value="!player1" maxlength="500" autocomplete="off"></label>
+        <button>Send</button>
+      </form>
+    </section>
+    <section>
+      <h2>Activity</h2>
+      <ul class="log" id="log"></ul>
+    </section>
+  </div>
+</main>
+
+<datalist id="recent"></datalist>
+<div class="toast" id="toast" role="status" hidden></div>
+
+<dialog id="settings" aria-labelledby="settingsTitle">
+  <div class="dialog-head">
+    <h2 id="settingsTitle">Settings</h2>
+    <button id="closeSettings">Done</button>
+  </div>
+  <div class="dialog-body">
+    <section>
+      <h3>Your Twitch channel</h3>
+      <p class="help">You don't need to log in. The bot only reads public chat.</p>
+      <form class="row" id="channelForm">
+        <input name="channel" aria-label="Twitch channel" placeholder="your channel name" autocomplete="off" spellcheck="false">
+        <button class="primary">Connect</button>
+      </form>
+      <p class="state" id="channelState"></p>
+    </section>
+
+    <section>
+      <h3>Voices</h3>
+      <p class="help">Free voices from your computer work already. Add either of these for custom ones, or use both.</p>
+
+      <h4>ElevenLabs</h4>
+      <p class="help">Create a key at <b>elevenlabs.io &gt; Developers &gt; API keys</b>. If you restrict it, allow Text to Speech, Voices (read), Models (read) and User (read). Your cloned voices show up in every voice menu.</p>
+      <form class="row" id="keyForm">
+        <input name="apiKey" type="password" aria-label="ElevenLabs API key" placeholder="Paste your API key" autocomplete="off" spellcheck="false">
+        <button class="primary">Save key</button>
+        <button type="button" id="removeKey" hidden>Remove key</button>
+        <button type="button" id="refreshVoices" hidden>Reload voices</button>
+      </form>
+      <p class="state" id="elevenState"></p>
+      <label class="field">Voice quality
+        <select data-setting="elevenlabs.model" id="model"></select>
+      </label>
+      <p class="help">v3 and v4 act out styles like whispering and shouting. Flash uses about half the credits, but only hints at them.</p>
+
+      <h4>Speaker.bot</h4>
+      <p class="help">In Speaker.bot, open <b>Settings &gt; WebSocket Server</b>, click <b>Start Server</b> and turn on <b>Auto Start</b>. Then list your voice aliases here, exactly as they're named under <b>Settings &gt; Voice Aliases</b>.</p>
+      <label class="field">Voice aliases, one per line
+        <textarea data-setting="speakerbot.aliases" data-kind="lines" rows="3" spellcheck="false"></textarea>
+      </label>
+      <label class="field">Address
+        <input data-setting="speakerbot.url" spellcheck="false">
+      </label>
+      <p class="state" id="speakerState"></p>
+
+      <label class="check"><input type="checkbox" data-setting="chat.fallback"> If a voice fails or runs out of credits, use a free voice instead</label>
+    </section>
+
+    <section>
+      <h3>OBS overlay</h3>
+      <p class="help">In OBS, add a <b>Browser</b> source, paste this address, and set the size to 1920 x 1080.</p>
+      <div class="row">
+        <input id="overlayUrl" readonly aria-label="Overlay address">
+        <button id="copyUrl" class="primary">Copy</button>
+      </div>
+      <p class="help">To place each player separately, add <code>?player=1</code>, <code>?player=2</code> and so on to the end.</p>
+      <label class="field">Play voices through
+        <select data-setting="audio.output">
+          <option value="dashboard">This page (OBS picks it up as desktop audio)</option>
+          <option value="overlay">The OBS overlay (you won't hear it unless you monitor it in OBS)</option>
+        </select>
+      </label>
+      <p class="help">Free voices always play through this page. Speaker.bot plays its own sound.</p>
+      <label class="field">Volume
+        <input type="range" min="0" max="1" step="0.05" data-setting="audio.volume" data-kind="number">
+      </label>
+      <label class="check"><input type="checkbox" data-setting="overlay.showText"> Show what's being said</label>
+      <label class="check"><input type="checkbox" data-setting="overlay.showJoinHint"> Show how to join under empty players</label>
+    </section>
+
+    <section>
+      <h3>Chat rules</h3>
+      <label class="field">Longest message, in characters
+        <input type="number" min="20" max="500" data-setting="chat.maxLength" data-kind="number">
+      </label>
+      <p class="help">Longer messages are cut short. This also limits how many credits one message can use.</p>
+      <label class="field">Drop people who haven't typed the keyword in this many minutes
+        <input type="number" min="1" max="120" data-setting="chat.poolMinutes" data-kind="number">
+      </label>
+      <label class="check"><input type="checkbox" data-setting="chat.stripEmotes"> Don't read emotes</label>
+      <label class="check"><input type="checkbox" data-setting="chat.sayNames"> Say the viewer's name before each message</label>
+      <label class="check"><input type="checkbox" data-setting="chat.allowTags"> Let players use any [sound tag], like [laughs] or [explosion] (ElevenLabs v3 and v4 only)</label>
+      <label class="field">Blocked words, one per line
+        <textarea data-setting="chat.blockedWords" data-kind="lines" rows="4" spellcheck="false"></textarea>
+      </label>
+      <p class="help">Messages with these words are skipped. Twitch AutoMod still filters chat first, and messages your mods delete are removed from the queue.</p>
+      <label class="field">Ignored viewers, one per line (add your other bots here)
+        <textarea data-setting="chat.blockedUsers" data-kind="lines" rows="3" spellcheck="false"></textarea>
+      </label>
+    </section>
+
+    <section>
+      <h3>TTS command</h3>
+      <p class="help">Lets people who aren't players send a single message, like <code>!tts hello</code>.</p>
+      <label class="check"><input type="checkbox" data-setting="ttsCommand.enabled"> Turn on the command</label>
+      <label class="field">Command
+        <input data-setting="ttsCommand.command" spellcheck="false">
+      </label>
+      <label class="field">Who can use it
+        <select data-setting="ttsCommand.who">
+          <option value="everyone">Everyone</option>
+          <option value="subs">Subscribers, VIPs and mods</option>
+          <option value="vips">VIPs and mods</option>
+          <option value="mods">Mods only</option>
+        </select>
+      </label>
+      <label class="field">Seconds each viewer waits between uses
+        <input type="number" min="0" max="3600" data-setting="ttsCommand.cooldown" data-kind="number">
+      </label>
+      <label class="field">Voice
+        <span class="row"><select id="guestVoice"></select><button type="button" id="testGuest">Test</button></span>
+      </label>
+      <label class="field">Style
+        <select id="guestStyle" data-setting="ttsCommand.style"></select>
+      </label>
+    </section>
+  </div>
+</dialog>
+
+<script type="module" src="/dashboard.js"></script>
+</body>
+</html>
