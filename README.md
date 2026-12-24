@@ -2,12 +2,12 @@
 
 Text to speech for Twitch cheers, in the style of DougDoug's streams. When someone cheers 300 bits, their message appears on stream and is read out loud, with your own picture bobbing along to the voice.
 
-It uses the voices built into Windows, so it works straight away. Add ElevenLabs or Speaker.bot for custom voices. There's no Twitch login, no OBS plugin and nothing to `npm install`.
+It uses the voices built into Windows, so it works straight away. Add ElevenLabs or Speaker.bot for custom voices. There's no Twitch login, no OBS plugin and nothing to install.
 
 ## Set up
 
 1. On this page, click **Code > Download ZIP** and unzip it somewhere you'll keep it.
-2. Double-click **start.bat**. If Node.js is missing, it offers to install it. The dashboard opens in your browser.
+2. Double-click **start.bat**. The dashboard opens in your browser.
 3. Type your Twitch channel name and click **Connect**.
 4. Drag **obs-overlay.html** from the bot's folder into OBS. In the source's properties, set the size to 1920 x 1080.
 
@@ -59,8 +59,10 @@ If either one stops working, a Windows voice takes over so no cheer is missed.
 
 - **Sound** plays through OBS when the overlay is open, otherwise through the dashboard.
 - **Keys and passwords** are saved in the `data` folder on your computer. The dashboard never shows them. Don't share that folder.
-- The bot needs Windows for the built-in voices. On a Mac or Linux, install Node.js 22+, run `node server.js`, and use ElevenLabs.
+- The bot needs Windows 10 or 11.
 
 ## For developers
 
-`npm test` runs the tests. Set `PORT` to use a port other than 4747 (then use the web address in OBS instead of the file).
+The bot is written in C#, in `src`. The dashboard and the alert are HTML files, in `src/pages`. `start.bat` builds `CheerTts.exe` from them with the C# compiler that comes with Windows, every time you open it, so your changes count straight away. That compiler only knows C# 5.
+
+`tests\run.bat` runs the tests. Set `PORT` to use a port other than 4747 (then use the web address in OBS instead of the file).

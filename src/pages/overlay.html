@@ -1,7 +1,52 @@
-// The alert viewers see. The OBS overlay and the dashboard's preview both draw it with this.
+<!doctype html>
+<!-- The alert viewers see. OBS shows it, and so does the dashboard's preview. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Cheer TTS overlay</title>
+<style>
+/* Everything here is set by Look on the dashboard. Custom CSS there can use these same class names:
+   .alert  .image  .box  .title  .message */
+* { box-sizing: border-box; margin: 0; }
+html, body { height: 100%; overflow: hidden; background: transparent; }
+[hidden] { display: none !important; }
 
-import { fillTemplate } from '/template.js';
+.screen { position: absolute; left: 0; top: 0; transform-origin: 0 0; overflow: hidden; }
+.alert {
+  position: absolute; display: flex; align-items: center; gap: 18px; width: max-content; max-width: 100%;
+  transform: var(--at); transition: transform var(--enter) cubic-bezier(0.25, 1.1, 0.4, 1), opacity var(--enter) ease-out;
+  font-family: var(--font), 'Segoe UI', sans-serif; font-weight: var(--weight); text-align: var(--align);
+}
+.alert[data-layout='above'] { flex-direction: column; }
+.alert[data-layout='below'] { flex-direction: column-reverse; }
+.alert[data-layout='left'] { flex-direction: row; }
+.alert[data-layout='right'] { flex-direction: row-reverse; }
 
+.image { max-width: var(--image-size); max-height: var(--image-size); object-fit: contain; flex: none; transform-origin: 50% 100%; }
+.box {
+  width: fit-content; max-width: var(--width); min-width: 0; padding: var(--padding); overflow-wrap: anywhere;
+  background: var(--box-color); border: var(--border) solid var(--border-color); border-radius: var(--radius);
+}
+.title, .message { line-height: 1.18; -webkit-text-stroke: var(--outline) var(--outline-color); paint-order: stroke fill; }
+.title { font-size: var(--title-size); color: var(--title-color); }
+.message { font-size: var(--message-size); color: var(--message-color); text-wrap: balance; }
+.title + .message { margin-top: 0.15em; }
+.caps { text-transform: uppercase; }
+.unsaid { opacity: 0; }
+
+.alert.instant { transition: none; }
+.alert.away { opacity: 0; }
+.alert.away[data-enter='none'] { transition: none; }
+.alert.away[data-enter='pop'] { transform: var(--at) scale(0.6); }
+.alert.away[data-enter='up'] { transform: var(--at) translateY(400px); }
+.alert.away[data-enter='down'] { transform: var(--at) translateY(-400px); }
+.alert.away[data-enter='left'] { transform: var(--at) translateX(700px); }
+.alert.away[data-enter='right'] { transform: var(--at) translateX(-700px); }
+</style>
+</head>
+<body>
+<!-- shared.html -->
+<script type="module">
 const SIZE = { width: 1920, height: 1080 }; // what the sizes in Look are measured against
 const MIN_TEXT = 16;
 
@@ -20,7 +65,7 @@ const MOTIONS = {
   squash: (level, amount) => `scale(${1 - 0.07 * level * amount}, ${1 + 0.2 * level * amount})`,
 };
 
-export class Alert {
+class Alert {
   #look = null;
   #level = 0;
   #words = [];
@@ -157,3 +202,41 @@ export class Alert {
     for (const { span, from } of this.#words) span.classList.toggle('unsaid', progress < 1 && progress <= from);
   }
 }
+
+/** Fills in {name}, {bits} and {message}, the same way as src/Words.cs. */
+function fillTemplate(template, { name = '', bits = 0, message = '' }) {
+  const values = { name, bits: bits.toLocaleString('en-US'), message };
+  return (bits === 1 ? template.replace(/\{bits\} bits\b/g, '{bits} bit') : template)
+    .replace(/\{(name|bits|message)\}/g, (_, key) => values[key])
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+// ------------------------------------------------------------------ the page
+
+const alert = new Alert(document.body);
+
+if (new URLSearchParams(location.search).has('preview')) {
+  // Inside the dashboard, which does the talking and tells this copy what to show.
+  window.alertView = alert;
+  window.dispatchEvent(new Event('alertready'));
+} else {
+  let staySeconds = 0;
+  const link = connect('overlay', {
+    onState({ settings }) {
+      staySeconds = settings.look.staySeconds;
+      alert.setLook(settings.look);
+    },
+    onSpeak: (event) => alert.show(event),
+    onPart: (event) => alert.changeVoice(event),
+    onEnd: ({ cut }) => (cut ? alert.hide() : alert.hideAfter(staySeconds)),
+  });
+  const frame = (now) => {
+    alert.frame(link.now(), now);
+    requestAnimationFrame(frame);
+  };
+  requestAnimationFrame(frame);
+}
+</script>
+</body>
+</html>

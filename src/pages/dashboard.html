@@ -1,6 +1,334 @@
-import { action, connect } from '/link.js';
-import { stripTags } from '/template.js';
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cheer TTS</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M32 3 56 34 32 46 8 34Z' fill='%23ffc53d'/%3E%3Cpath d='M32 3 32 46 8 34Z' fill='%23ffd97a'/%3E%3Cpath d='M8 40 32 52 56 40 32 62Z' fill='%23e09a00'/%3E%3C/svg%3E">
+<style>
+/* The stream preview is the main thing on the page. Everything else sits around it and stays quiet. */
+:root {
+  --page: #232859;
+  --board: #171b40;
+  --field: #2a3069;
+  --edge: #4c559f;
+  --line: #363d80;
+  --text: #f3f1ff;
+  --soft: #b7bcec;
+  --action: #ffc53d;
+  --ink: #1b1638;
+  --bad: #ff9c8a;
+  --good: #6fe3b6;
+  --display: Bahnschrift, 'DIN Alternate', 'Segoe UI', sans-serif;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; margin: 0; }
+[hidden] { display: none !important; }
+body { background: var(--page); color: var(--text); font: 15px/1.45 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif; }
+h1, h2, h3, h4 { font-family: var(--display); line-height: 1.15; }
+h2 { font-size: 20px; }
+h3 { font-size: 19px; }
+h4 { font-size: 16px; margin-top: 8px; }
+code { font: 600 0.95em var(--display); color: var(--action); }
 
+button, input, select, textarea { font: inherit; color: inherit; border-radius: 7px; }
+button, .file { background: var(--field); border: 1px solid var(--edge); border-radius: 7px; padding: 6px 12px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+button:hover:not(:disabled), .file:hover { background: #38408a; }
+button:disabled { opacity: 0.45; cursor: default; }
+button.primary, button[aria-pressed='true'] { background: var(--action); border-color: var(--action); color: var(--ink); }
+button.primary:hover:not(:disabled) { background: #ffd56e; }
+button.link { background: none; border: 0; padding: 2px 4px; color: var(--soft); text-decoration: underline; }
+input:not([type]), input[type='password'], input[type='number'], select, textarea { background: var(--field); border: 1px solid var(--edge); padding: 6px 9px; min-width: 0; width: 100%; }
+textarea { resize: vertical; }
+textarea.code { font: 13px/1.5 Consolas, monospace; }
+input::placeholder, textarea::placeholder { color: #9aa1dc; }
+input[type='checkbox'] { width: 18px; height: 18px; accent-color: var(--action); flex: none; }
+input[type='range'] { accent-color: var(--action); width: 100%; min-width: 0; }
+input[type='color'] { width: 100%; height: 34px; padding: 2px; background: var(--field); border: 1px solid var(--edge); cursor: pointer; }
+:focus-visible, .file:focus-within { outline: 3px solid var(--action); outline-offset: 2px; }
+
+.bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 24px; padding: 12px 20px; }
+.bar h1 { font-size: 25px; }
+.statuses { list-style: none; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 18px; flex: 1; color: var(--soft); }
+.statuses li::before { content: ''; display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 7px; background: #7f86c4; }
+.statuses li.connected::before { background: var(--good); }
+.statuses li.connecting::before { background: var(--action); }
+.statuses li.error::before { background: var(--bad); }
+.transport { display: flex; flex-wrap: wrap; gap: 8px; }
+.switch::before { content: ''; display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 8px; background: #7f86c4; }
+.switch[aria-checked='true']::before { background: var(--good); }
+.notice { margin: 0 20px 12px; padding: 9px 14px; border-radius: 7px; background: var(--action); color: var(--ink); font-weight: 600; }
+
+main { display: grid; grid-template-columns: minmax(0, 1fr) 420px; gap: 20px; padding: 0 20px 24px; align-items: start; }
+.live { display: grid; gap: 26px; min-width: 0; }
+.monitor { position: relative; width: 100%; aspect-ratio: 16 / 9; overflow: hidden; border-radius: 10px; }
+.monitor iframe, .grab { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
+.monitor iframe { color-scheme: normal; }
+.grab { cursor: grab; touch-action: none; border-radius: 10px; }
+.grab:focus-visible { outline-offset: -4px; }
+.grab.moving { cursor: grabbing; }
+.monitor[data-behind='dark'] { background: #16161c; }
+.monitor[data-behind='light'] { background: #eceef2; }
+/* A busy, colorful scene, to check the text can be read on top of a real game. */
+.monitor[data-behind='game'] {
+  background:
+    radial-gradient(circle at 82% 22%, #fff3b0 0 5%, transparent 5.3%),
+    radial-gradient(ellipse at 20% 104%, #2f7d4f 0 34%, transparent 34.3%),
+    radial-gradient(ellipse at 78% 112%, #3f9a5c 0 42%, transparent 42.3%),
+    linear-gradient(#5fb4e8, #bfe6f2 62%, #7cc67f 62%);
+}
+.under { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px 20px; padding: 8px 0 14px; }
+.inline { display: flex; align-items: center; gap: 8px; color: var(--soft); white-space: nowrap; }
+.quick { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; margin-bottom: 12px; }
+.quick label, .test label { display: grid; gap: 3px; color: var(--soft); }
+.quick select, .test input { color: var(--text); }
+.quick input[type='range'] { align-self: center; }
+.test { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; }
+.test .who { flex: 1 1 130px; }
+.test .bits { flex: 0 0 96px; }
+.test .text { flex: 4 1 240px; }
+
+.lists { display: grid; grid-template-columns: 1fr 1fr; gap: 28px; }
+.list { list-style: none; padding: 0; margin-top: 6px; max-height: 340px; overflow-y: auto; }
+.list li { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 7px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.list li > div:first-child { min-width: 0; flex: 1; }
+.list li.empty { color: var(--soft); }
+.list small { display: block; color: var(--action); font-size: 14px; }
+.list .buttons { display: flex; gap: 4px; flex: none; }
+.list .now { box-shadow: inset 4px 0 var(--action); padding-left: 12px; }
+.amount { color: var(--soft); white-space: nowrap; }
+/* The same colors Twitch gives each size of cheer. */
+.amount::before { content: ''; display: inline-block; width: 9px; height: 13px; margin: 0 5px 0 7px; vertical-align: -1px; background: var(--gem); clip-path: polygon(50% 0, 100% 55%, 50% 100%, 0 55%); }
+.log { max-height: 220px; }
+.log li { display: block; }
+.log time { color: var(--soft); margin-right: 8px; font-variant-numeric: tabular-nums; }
+.log .error { color: var(--bad); }
+
+.panel { background: var(--board); border-radius: 10px; position: sticky; top: 12px; max-height: calc(100vh - 24px); display: flex; flex-direction: column; overflow: hidden; }
+.tabs { display: flex; padding: 0 8px; border-bottom: 1px solid var(--line); flex: none; }
+.tabs button { flex: 1; background: none; border: 0; border-bottom: 3px solid transparent; border-radius: 0; padding: 12px 4px 9px; color: var(--soft); }
+.tabs button:hover { background: none; color: var(--text); }
+.tabs button[aria-selected='true'] { color: var(--text); border-bottom-color: var(--action); }
+.tabs button:focus-visible { outline-offset: -4px; }
+[role='tabpanel'] { overflow-y: auto; padding: 0 18px 16px; }
+[role='tabpanel'] section { display: grid; gap: 10px; padding: 16px 0; }
+[role='tabpanel'] section + section, #voiceList + section { border-top: 1px solid var(--line); }
+.help { color: var(--soft); max-width: 68ch; }
+.field { display: grid; gap: 4px; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.row > input, .row > select { flex: 1; }
+.check { display: flex; gap: 10px; align-items: center; cursor: pointer; }
+.pair { display: grid; grid-template-columns: 118px minmax(0, 1fr); align-items: center; gap: 10px; }
+.pair > span:first-child { color: var(--soft); }
+.slide { display: grid; grid-template-columns: minmax(0, 1fr) 72px; gap: 10px; align-items: center; }
+.slide input[type='number'] { padding: 4px 6px; }
+.two { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.file { position: relative; overflow: hidden; display: inline-block; }
+.file input { position: absolute; inset: 0; opacity: 0; cursor: pointer; font-size: 0; }
+.thumb { width: 52px; height: 52px; object-fit: contain; }
+.presets { display: flex; flex-wrap: wrap; gap: 8px; }
+details summary { cursor: pointer; font-weight: 600; }
+details > div { display: grid; gap: 10px; padding-top: 10px; }
+.voice { border-top: 1px solid var(--line); }
+.voice > summary { padding: 11px 0; display: flex; gap: 10px; align-items: center; list-style: none; }
+.voice > summary::before { content: ''; border: 5px solid transparent; border-left-color: var(--soft); margin-right: -4px; }
+.voice[open] > summary::before { transform: rotate(90deg) translate(2px, 2px); }
+.voice .who { font: 700 18px/1.2 var(--display); }
+.voice .about { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 1px 9px; }
+.voice .keys { color: var(--action); overflow-wrap: anywhere; }
+.voice .keys:empty { display: none; }
+.voice .which { flex-basis: 100%; min-width: 0; color: var(--soft); font-weight: 400; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.voice > div { padding: 2px 0 16px; }
+.state { color: var(--soft); }
+.state.connected { color: var(--good); }
+.state.error { color: var(--bad); }
+.state:empty { display: none; }
+
+.toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 20; max-width: min(90vw, 560px); padding: 11px 18px; border-radius: 8px; background: var(--text); color: var(--ink); font-weight: 600; }
+.toast.error { background: var(--bad); }
+
+@media (max-width: 1080px) {
+  main { grid-template-columns: minmax(0, 1fr); }
+  .panel { position: static; max-height: none; }
+}
+@media (max-width: 640px) {
+  .lists, .quick { grid-template-columns: minmax(0, 1fr); }
+  .bar, main { padding-left: 12px; padding-right: 12px; }
+}
+</style>
+</head>
+<body>
+<header class="bar">
+  <h1>Cheer TTS</h1>
+  <ul class="statuses" id="statuses"></ul>
+  <div class="transport">
+    <button id="onOff" class="switch" role="switch">TTS is on</button>
+    <button id="pause">Pause</button>
+    <button id="mute">Mute</button>
+    <button id="skip">Skip</button>
+    <button id="clear">Clear queue</button>
+  </div>
+</header>
+<p class="notice" id="notice" role="status" hidden></p>
+
+<main>
+  <div class="live">
+    <section aria-label="Preview">
+      <div class="monitor" id="monitor" data-behind="game">
+        <iframe id="preview" src="/overlay?preview" title="Alert preview" tabindex="-1"></iframe>
+        <div class="grab" id="grab" tabindex="0" role="application" aria-label="Move the alert. Drag it, or use the arrow keys."></div>
+      </div>
+      <div class="under">
+        <p class="help" id="previewHelp">Drag the alert to move it. Changes show up in OBS straight away.</p>
+        <label class="inline">Preview on
+          <select id="behind">
+            <option value="game">Colorful game</option>
+            <option value="dark">Dark</option>
+            <option value="light">Light</option>
+          </select>
+        </label>
+      </div>
+      <div class="quick">
+        <label>Voice for cheers <select id="cheerVoice"></select></label>
+        <label>Volume <input type="range" min="0" max="1" step="0.01" data-setting="audio.volume" data-kind="number"></label>
+      </div>
+      <form id="testCheer" class="test">
+        <label class="who">Name <input name="name" value="test_viewer" maxlength="25" autocomplete="off"></label>
+        <label class="bits">Bits <input name="bits" type="number" value="300" min="1" max="1000000"></label>
+        <label class="text">Message <input name="text" value="hello streamer, this is my cheer" maxlength="500" autocomplete="off"></label>
+        <button class="primary">Send test cheer</button>
+      </form>
+    </section>
+    <div class="lists">
+      <section>
+        <h2>Up next</h2>
+        <ol class="list" id="queue"></ol>
+      </section>
+      <section>
+        <h2>Recent cheers</h2>
+        <ul class="list" id="recent"></ul>
+      </section>
+    </div>
+  </div>
+
+  <aside class="panel">
+    <div class="tabs" role="tablist" aria-label="Settings">
+      <button role="tab" id="tab-look" aria-controls="look">Look</button>
+      <button role="tab" id="tab-voices" aria-controls="voices">Voices</button>
+      <button role="tab" id="tab-cheers" aria-controls="cheers">Cheers</button>
+      <button role="tab" id="tab-setup" aria-controls="setup">Setup</button>
+    </div>
+
+    <div role="tabpanel" id="look" aria-labelledby="tab-look"></div>
+
+    <div role="tabpanel" id="voices" aria-labelledby="tab-voices" hidden>
+      <section>
+        <label class="check"><input type="checkbox" data-setting="cheers.keyWords"> Let viewers switch voices with [key words]</label>
+        <p class="help" id="keyWordHelp"></p>
+      </section>
+      <div id="voiceList"></div>
+      <section><button id="addVoice">Add a voice</button></section>
+    </div>
+
+    <div role="tabpanel" id="cheers" aria-labelledby="tab-cheers" hidden>
+      <section>
+        <h3>What gets read</h3>
+        <label class="field">Smallest cheer to read, in bits
+          <input type="number" min="1" max="1000000" data-setting="cheers.minBits" data-kind="number"></label>
+        <p class="help">Smaller cheers still appear under Recent cheers, where you can play them yourself.</p>
+        <label class="field">What the voice says
+          <input data-setting="cheers.spoken" spellcheck="false"></label>
+        <p class="help">Use <code>{message}</code>, <code>{name}</code> and <code>{bits}</code>. For example: <code>{name} says {message}</code></p>
+        <label class="field">Longest message, in characters
+          <input type="number" min="20" max="500" data-setting="cheers.maxLength" data-kind="number"></label>
+        <p class="help">Longer messages are cut short. This also limits how many ElevenLabs credits one cheer can use.</p>
+        <label class="check"><input type="checkbox" data-setting="cheers.showEmpty"> Show cheers that have no message</label>
+      </section>
+      <section>
+        <h3>Filters</h3>
+        <label class="field">Blocked words, one per line
+          <textarea data-setting="filters.blockedWords" data-kind="lines" rows="4" spellcheck="false"></textarea></label>
+        <p class="help">Cheers with these words aren't shown or read. If your mods delete a cheer or time someone out, it's stopped and removed too.</p>
+        <label class="field">Ignored viewers, one per line
+          <textarea data-setting="filters.blockedUsers" data-kind="lines" rows="3" spellcheck="false"></textarea></label>
+        <label class="check"><input type="checkbox" data-setting="filters.stripEmotes"> Leave out emotes</label>
+        <label class="check"><input type="checkbox" data-setting="filters.allowTags"> Let viewers use [sound tags], like [laughs] (ElevenLabs v3 and v4)</label>
+      </section>
+    </div>
+
+    <div role="tabpanel" id="setup" aria-labelledby="tab-setup" hidden>
+      <section>
+        <h3>Twitch channel</h3>
+        <form class="row" id="channelForm">
+          <input name="channel" aria-label="Twitch channel" placeholder="your channel name" autocomplete="off" spellcheck="false">
+          <button class="primary">Connect</button>
+        </form>
+        <p class="state" id="channelState"></p>
+        <p class="help">You don't need to log in. The bot only reads public chat.</p>
+      </section>
+      <section>
+        <h3>OBS</h3>
+        <p class="state" id="overlayState"></p>
+        <p class="help">Drag the file <b>obs-overlay.html</b> from the bot's folder into OBS. In the source's properties, set the size to 1920 x 1080.</p>
+        <div class="row"><button id="showFile">Show me the file</button><button id="copyUrl">Copy a web address instead</button></div>
+        <details id="obsAuto">
+          <summary>Let the bot add it for you</summary>
+          <div>
+            <p class="help">In OBS, open <b>Tools &gt; WebSocket Server Settings</b>, tick <b>Enable WebSocket server</b> and click <b>Apply</b>. Then click <b>Show Connect Info</b> and copy the password here.</p>
+            <form class="row" id="obsForm">
+              <input name="password" type="password" aria-label="OBS WebSocket password" autocomplete="off" spellcheck="false">
+              <button class="primary">Connect</button>
+              <button type="button" id="obsOff" hidden>Disconnect</button>
+            </form>
+            <p class="state" id="obsState"></p>
+            <div class="row" id="obsAdd" hidden>
+              <select id="obsScene" aria-label="OBS scene"></select>
+              <button class="primary" id="obsInstall">Add to OBS</button>
+            </div>
+          </div>
+        </details>
+      </section>
+      <section>
+        <h3>Voices</h3>
+        <p class="help">Windows voices work already. Add ElevenLabs or Speaker.bot for custom ones. If either stops working, Windows voices take over.</p>
+        <h4>ElevenLabs</h4>
+        <form class="row" id="keyForm">
+          <input name="apiKey" type="password" aria-label="ElevenLabs API key" autocomplete="off" spellcheck="false">
+          <button class="primary">Save key</button>
+        </form>
+        <div class="row" id="keyExtras" hidden><button id="refreshVoices">Reload voices</button><button id="removeKey">Remove key</button></div>
+        <p class="state" id="elevenState"></p>
+        <p class="help">Create a key at <b>elevenlabs.io &gt; Developers &gt; API keys</b>. If you restrict it, allow Text to Speech, Voices (read), Models (read) and User (read).</p>
+        <label class="field">Quality <select data-setting="elevenlabs.model" id="model"></select></label>
+        <p class="help">v3 and v4 act out styles like whispering. Flash uses about half the credits, but only hints at them.</p>
+        <h4>Speaker.bot</h4>
+        <label class="field">Voice aliases, one per line
+          <textarea data-setting="speakerbot.aliases" data-kind="lines" rows="3" spellcheck="false"></textarea></label>
+        <p class="state" id="speakerState"></p>
+        <p class="help">Type them exactly as they're named under <b>Settings &gt; Voice Aliases</b>. Then open <b>Settings &gt; WebSocket Server</b>, click <b>Start Server</b> and turn on <b>Auto Start</b>.</p>
+        <label class="field">Address <input data-setting="speakerbot.url" spellcheck="false"></label>
+      </section>
+      <section>
+        <h3>Sound</h3>
+        <label class="field">Play sound through
+          <select data-setting="audio.output">
+            <option value="auto">OBS when it's open, otherwise this page</option>
+            <option value="overlay">Only OBS</option>
+            <option value="dashboard">Only this page</option>
+          </select></label>
+      </section>
+      <section>
+        <h3>Activity</h3>
+        <ul class="list log" id="log"></ul>
+      </section>
+    </div>
+  </aside>
+</main>
+
+<datalist id="fonts"></datalist>
+<div class="toast" id="toast" role="status" hidden></div>
+<!-- shared.html -->
+<script type="module">
 const $ = (id) => document.getElementById(id);
 const voiceViews = new Map(); // voice id -> its controls
 let state = null;
@@ -8,6 +336,11 @@ let online = false;
 let soundReady = false;
 
 // ------------------------------------------------------------------ helpers
+
+/** Takes out [key words] and [sound tags], the same way as src/Words.cs. */
+function stripTags(text) {
+  return text.replace(/\[[^\]]*\]/g, ' ').replace(/\s+/g, ' ').trim();
+}
 
 function h(tag, props = {}, ...children) {
   const { dataset, ...rest } = props;
@@ -651,7 +984,7 @@ $('obsInstall').onclick = () => run('addToObs', { scene: $('obsScene').value }, 
 $('testCheer').onsubmit = (event) => {
   event.preventDefault();
   const { name, bits, text } = event.target.elements;
-  run('testCheer', { name: name.value, bits: bits.value, text: text.value });
+  run('testCheer', { name: name.value, bits: Number(bits.value), text: text.value });
 };
 $('channelForm').elements.channel.oninput = (event) => (event.target.dataset.touched = '1');
 $('channelForm').onsubmit = async (event) => {
@@ -726,3 +1059,6 @@ function frame(now) {
   requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
+</script>
+</body>
+</html>

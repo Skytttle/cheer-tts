@@ -1,0 +1,9 @@
+# What the C# compiler needs to know. start.bat uses this.
+/nologo /optimize /warn:4 /warnaserror /utf8output /codepage:65001
+/r:System.dll /r:System.Core.dll /r:System.Net.Http.dll /r:System.Web.dll /r:System.Web.Extensions.dll
+/r:System.Drawing.dll /r:System.Speech.dll
+/r:System.Runtime.dll /r:System.Runtime.InteropServices.WindowsRuntime.dll
+/r:Windows.Foundation.winmd /r:Windows.Media.winmd /r:Windows.Storage.winmd
+/resource:src\pages\dashboard.html,dashboard.html
+/resource:src\pages\overlay.html,overlay.html
+/resource:src\pages\shared.html,shared.html

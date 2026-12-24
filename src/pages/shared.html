@@ -1,9 +1,9 @@
-// Shared by the dashboard and the overlay: talks to the bot and plays the sounds.
-
+<!-- Used by the dashboard and the overlay: talks to the bot and plays the sounds. -->
+<script>
 const FRAME_MS = 20;
-const DING_SECONDS = 0.7; // matches DING_MS in src/app.js
+const DING_SECONDS = 0.7; // matches DingMs in src/App.Cheers.cs
 
-export async function post(path, body) {
+async function post(path, body) {
   const response = await fetch(path, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -14,7 +14,7 @@ export async function post(path, body) {
   if (!response.ok) throw new Error(result.error ?? 'Something went wrong.');
 }
 
-export const action = (type, details = {}) => post('/api/action', { type, ...details });
+const action = (type, details = {}) => post('/api/action', { type, ...details });
 
 // ------------------------------------------------------------------ sound shaping
 
@@ -43,7 +43,7 @@ function pretendLevel(ms) {
  * Makes speech `factor` times as long without changing its pitch: short overlapping slices are laid
  * out further apart (or closer), each nudged to where it lines up best with the one before.
  */
-export function stretch(samples, sampleRate, factor) {
+function stretch(samples, sampleRate, factor) {
   const hop = Math.round(sampleRate * 0.02);
   const size = hop * 2;
   const search = Math.round(sampleRate * 0.01);
@@ -157,7 +157,7 @@ function connectEffect(context, effect, source, target, made) {
 /**
  * handlers: onState(state), onSpeak(event), onPart(event), onEnd(event), onOnline(boolean), onReady(boolean)
  */
-export function connect(role, handlers) {
+function connect(role, handlers) {
   const clientId = crypto.randomUUID();
   const context = new AudioContext();
   const master = context.createGain();
@@ -305,3 +305,4 @@ export function connect(role, handlers) {
     },
   };
 }
+</script>

@@ -2,32 +2,34 @@
 title Cheer TTS
 cd /d "%~dp0"
 
-where node >nul 2>nul
-if errorlevel 1 goto install
-node -e "process.exit(parseInt(process.versions.node) < 22 ? 1 : 0)"
-if errorlevel 1 goto install
+rem Windows comes with everything this needs, even the C# compiler.
+set "net=%WINDIR%\Microsoft.NET\Framework64\v4.0.30319"
+if not exist "%net%\csc.exe" set "net=%WINDIR%\Microsoft.NET\Framework\v4.0.30319"
+if not exist "%net%\csc.exe" goto missing
 
-node server.js
+rem Turn the code into CheerTts.exe, which takes a second. If the old one can't be deleted, it's already running.
+del CheerTts.exe >nul 2>nul
+if exist CheerTts.exe goto run
+"%net%\csc.exe" /noconfig "/lib:%net%\WPF,%WINDIR%\System32\WinMetadata" @src\CheerTts.rsp /out:CheerTts.exe src\*.cs
+if errorlevel 1 goto failed
+
+:run
+.\CheerTts.exe %*
+if errorlevel 2 exit /b
 echo.
 echo Cheer TTS has stopped.
 pause
 exit /b
 
-:install
+:missing
 echo.
-echo Cheer TTS needs Node.js 22 or newer, which is free.
-echo.
-where winget >nul 2>nul
-if errorlevel 1 goto manual
-choice /m "Install it now"
-if errorlevel 2 goto manual
-winget install --id OpenJS.NodeJS.LTS -e
-echo.
-echo When the install finishes, close this window and open start.bat again.
+echo Cheer TTS needs .NET Framework 4.8, which is part of Windows 10 and 11.
+echo Get it from https://dotnet.microsoft.com/download/dotnet-framework/net48 and open start.bat again.
 pause
-exit /b
+exit /b 1
 
-:manual
-echo Download it from https://nodejs.org, install it, then open start.bat again.
+:failed
+echo.
+echo Cheer TTS couldn't start. Download it again, and unzip the whole folder before you open start.bat.
 pause
-exit /b
+exit /b 1
