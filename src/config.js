@@ -5,91 +5,132 @@ import { join } from 'node:path';
 import { resolveStyle } from './text.js';
 import { normalizeChannel } from './twitch.js';
 
-export const MAX_SLOTS = 6;
-const SLOT_COLORS = ['#ff6b4a', '#4fd6a5', '#ffc53d', '#5cb8ff', '#ff8fc4', '#b79bff'];
-const PROVIDERS = ['browser', 'elevenlabs', 'speakerbot'];
+export const MAX_VOICES = 24;
+const STARTER_NAME = 'voice';
 
-export function newSlot(id) {
+export function newVoice(id) {
   return {
     id,
-    keyword: `!player${id}`,
-    color: SLOT_COLORS[(id - 1) % SLOT_COLORS.length],
-    image: '',
-    voice: { provider: 'browser', id: '' },
+    name: `${STARTER_NAME}${id}`, // what viewers type to choose it
+    voice: { provider: 'windows', id: '' }, // '' is the Windows default voice
     style: '',
-    ttsOn: true,
+    effect: 'none',
+    speed: 1,
+    pitch: 1,
+    volume: 1,
+    minBits: 1,
+    image: '',
   };
 }
+
+/** True until the streamer (or voice setup) gives it a real name. */
+export const hasStarterName = (voice) => voice.name === `${STARTER_NAME}${voice.id}`;
 
 const defaults = () => ({
   channel: '',
   elevenlabs: { apiKey: '', model: 'eleven_v4' },
   speakerbot: { url: 'ws://127.0.0.1:7680/', aliases: [] },
-  audio: { output: 'dashboard', volume: 0.9 },
-  chat: {
-    maxLength: 200,
-    stripEmotes: true,
-    allowTags: false,
-    sayNames: false,
-    fallback: true,
-    poolMinutes: 8,
-    blockedWords: [],
-    blockedUsers: [],
+  obs: { url: 'ws://127.0.0.1:4455', password: '', enabled: false },
+  audio: { output: 'auto', volume: 0.9 },
+  cheers: {
+    on: true,
+    minBits: 300,
+    voiceId: 1, // 0 = a random one
+    viewersChoose: false,
+    spoken: '{message}',
+    showEmpty: false,
+    maxLength: 300,
   },
-  ttsCommand: { enabled: false, command: '!tts', who: 'everyone', cooldown: 30, voice: { provider: 'browser', id: '' }, style: '' },
-  overlay: { showText: true, showJoinHint: true },
-  slots: [newSlot(1), newSlot(2), newSlot(3)],
+  filters: { stripEmotes: true, allowTags: false, blockedWords: [], blockedUsers: [] },
+  look: {
+    x: 50, y: 92, width: 760,
+    layout: 'above', align: 'center',
+    image: '', imageSize: 300, motion: 'bob', motionAmount: 100,
+    title: '{name} cheered {bits} bits', showMessage: true, reveal: 'all',
+    font: 'Bahnschrift', weight: 700, uppercase: false,
+    titleSize: 38, titleColor: '#ffc53d', messageSize: 46, messageColor: '#ffffff',
+    outlineWidth: 0, outlineColor: '#000000',
+    boxColor: '#17132e', boxOpacity: 88, boxRadius: 14, boxPadding: 26, borderWidth: 0, borderColor: '#ffc53d',
+    enter: 'pop', enterMs: 350, staySeconds: 2.5,
+    sound: 'none', soundFile: '', soundMs: 0, soundVolume: 0.7,
+    css: '',
+  },
+  voices: [newVoice(1)],
 });
 
 const text = (max) => (v) => (typeof v === 'string' ? v.trim().slice(0, max) : undefined);
 const flag = (v) => (typeof v === 'boolean' ? v : undefined);
 const number = (min, max) => (v) =>
   typeof v === 'number' && Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : undefined;
+const whole = (min, max) => (v) => (Number.isFinite(v) ? Math.round(Math.min(max, Math.max(min, v))) : undefined);
 const oneOf = (...options) => (v) => (options.includes(v) ? v : undefined);
 const list = (clean = (s) => s) => (v) =>
   Array.isArray(v)
     ? [...new Set(v.filter((s) => typeof s === 'string').map((s) => clean(s.trim())).filter(Boolean))].slice(0, 1000)
     : undefined;
-const command = (v) => (typeof v === 'string' && /^\S{2,30}$/.test(v.trim()) ? v.trim().toLowerCase() : undefined);
+const color = (v) => (/^#[0-9a-f]{6}$/i.test(v) ? v : undefined);
+const file = (v) => (v === '' || /^[\w-]+\.(png|gif|webp|jpg|mp3|wav|ogg)$/.test(v) ? v : undefined);
 const voice = (v) =>
-  PROVIDERS.includes(v?.provider) && typeof v.id === 'string' ? { provider: v.provider, id: v.id.slice(0, 300) } : undefined;
+  ['windows', 'elevenlabs', 'speakerbot'].includes(v?.provider) && typeof v.id === 'string'
+    ? { provider: v.provider, id: v.id.slice(0, 300) }
+    : undefined;
 const style = (v) => (v === '' || v === 'random' ? v : (resolveStyle(v) ?? undefined));
 const wsUrl = (v) => (typeof v === 'string' && /^wss?:\/\/\S+$/i.test(v.trim()) ? v.trim() : undefined);
+
+/** One word, and not a style, because viewers type both the same way: "(goblin) hi", "(angry) hi". */
+export function cleanVoiceName(v) {
+  const name = typeof v === 'string' ? v.trim().toLowerCase() : '';
+  return /^[\p{L}\p{N}_-]{1,24}$/u.test(name) && !resolveStyle(name) ? name : undefined;
+}
 
 // Every setting the dashboard may change, with the check it must pass.
 const SCHEMA = {
   channel: (v) => (v === '' ? '' : normalizeChannel(v) || undefined),
   elevenlabs: { apiKey: text(200), model: text(100) },
   speakerbot: { url: wsUrl, aliases: list() },
-  audio: { output: oneOf('dashboard', 'overlay'), volume: number(0, 1) },
-  chat: {
-    maxLength: number(20, 500),
+  obs: { url: wsUrl, password: text(200), enabled: flag },
+  audio: { output: oneOf('auto', 'overlay', 'dashboard'), volume: number(0, 1) },
+  cheers: {
+    on: flag,
+    minBits: whole(1, 1_000_000),
+    voiceId: whole(0, 1_000_000),
+    viewersChoose: flag,
+    spoken: (v) => (typeof v === 'string' && v.includes('{message}') ? v.trim().slice(0, 200) : undefined),
+    showEmpty: flag,
+    maxLength: whole(20, 500),
+  },
+  filters: {
     stripEmotes: flag,
     allowTags: flag,
-    sayNames: flag,
-    fallback: flag,
-    poolMinutes: number(1, 120),
     blockedWords: list(),
     blockedUsers: list((s) => s.replace(/^@/, '').toLowerCase()),
   },
-  ttsCommand: {
-    enabled: flag,
-    command,
-    who: oneOf('everyone', 'subs', 'vips', 'mods'),
-    cooldown: number(0, 3600),
-    voice,
-    style,
+  look: {
+    x: number(0, 100), y: number(0, 100), width: whole(200, 1920),
+    layout: oneOf('above', 'below', 'left', 'right'), align: oneOf('left', 'center', 'right'),
+    image: file, imageSize: whole(40, 1080), motion: oneOf('none', 'bob', 'grow', 'shake', 'squash'), motionAmount: whole(0, 300),
+    title: text(200), showMessage: flag, reveal: oneOf('all', 'words'),
+    font: text(100), weight: whole(100, 900), uppercase: flag,
+    titleSize: whole(10, 200), titleColor: color, messageSize: whole(10, 200), messageColor: color,
+    outlineWidth: whole(0, 30), outlineColor: color,
+    boxColor: color, boxOpacity: whole(0, 100), boxRadius: whole(0, 200), boxPadding: whole(0, 200),
+    borderWidth: whole(0, 40), borderColor: color,
+    enter: oneOf('none', 'fade', 'pop', 'up', 'down', 'left', 'right'), enterMs: whole(0, 3000), staySeconds: number(0, 30),
+    sound: oneOf('none', 'ding', 'custom'), soundFile: file, soundMs: whole(0, 10_000), soundVolume: number(0, 1),
+    css: text(20_000),
   },
-  overlay: { showText: flag, showJoinHint: flag },
 };
 
-const SLOT_SCHEMA = {
-  keyword: command,
-  color: (v) => (/^#[0-9a-f]{6}$/i.test(v) ? v : undefined),
-  image: (v) => (v === '' || /^[\w-]+\.(png|gif|webp|jpg)$/.test(v) ? v : undefined),
+const VOICE_SCHEMA = {
+  name: cleanVoiceName,
   voice,
   style,
-  ttsOn: flag,
+  effect: oneOf('none', 'echo', 'cave', 'radio', 'robot'),
+  speed: number(0.5, 2),
+  pitch: number(0.5, 2),
+  volume: number(0, 2),
+  minBits: whole(1, 1_000_000),
+  image: file,
 };
 
 /** Copies valid values from `patch` onto `target`; unknown keys and bad values are reported, not applied. */
@@ -128,11 +169,15 @@ export class Config {
       return;
     }
     merge(this.values, saved, SCHEMA);
-    if (Array.isArray(saved.slots) && saved.slots.length) {
-      this.values.slots = saved.slots.slice(0, MAX_SLOTS).map((savedSlot, index) => {
-        const slot = newSlot(index + 1);
-        merge(slot, savedSlot, SLOT_SCHEMA);
-        return slot;
+    if (Array.isArray(saved.voices) && saved.voices.length) {
+      const used = new Set();
+      this.values.voices = saved.voices.slice(0, MAX_VOICES).map((savedVoice, index) => {
+        let id = Number.isInteger(savedVoice?.id) && savedVoice.id > 0 ? savedVoice.id : index + 1;
+        while (used.has(id)) id++;
+        used.add(id);
+        const character = newVoice(id);
+        merge(character, savedVoice, VOICE_SCHEMA);
+        return character;
       });
     }
   }
@@ -143,10 +188,17 @@ export class Config {
     return rejected;
   }
 
-  updateSlot(slot, patch) {
-    const rejected = merge(slot, patch, SLOT_SCHEMA);
+  updateVoice(character, patch) {
+    const rejected = merge(character, patch, VOICE_SCHEMA);
     this.save();
     return rejected;
+  }
+
+  /** Puts the look back to how it came, keeping uploaded files. */
+  resetLook() {
+    const { image, soundFile, soundMs } = this.values.look;
+    this.values.look = { ...defaults().look, image, soundFile, soundMs };
+    this.save();
   }
 
   save() {

@@ -1,5 +1,5 @@
 @echo off
-title Chat Puppets
+title Cheer TTS
 cd /d "%~dp0"
 
 where node >nul 2>nul
@@ -9,13 +9,13 @@ if errorlevel 1 goto install
 
 node server.js
 echo.
-echo Chat Puppets has stopped.
+echo Cheer TTS has stopped.
 pause
 exit /b
 
 :install
 echo.
-echo Chat Puppets needs Node.js 22 or newer, which is free.
+echo Cheer TTS needs Node.js 22 or newer, which is free.
 echo.
 where winget >nul 2>nul
 if errorlevel 1 goto manual

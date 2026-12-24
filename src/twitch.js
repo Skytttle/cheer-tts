@@ -56,18 +56,15 @@ export function toChatMessage({ tags, prefix, params }) {
     emotes = emotes.replace(/(\d+)-(\d+)/g, (_, a, b) => `${a - shift}-${b - shift}`);
   }
   const login = prefix.split('!')[0].toLowerCase();
-  const badges = (tags.badges ?? '').split(',').map((b) => b.split('/')[0]);
-  const broadcaster = badges.includes('broadcaster');
-  const mod = broadcaster || tags.mod === '1' || badges.includes('moderator') || badges.includes('lead_moderator');
   return {
     id: tags.id ?? '',
     login,
     name: tags['display-name']?.trim() || login,
     text,
     emotes,
-    mod,
-    vip: mod || badges.includes('vip'),
-    sub: tags.subscriber === '1' || badges.includes('founder'),
+    bits: Number(tags.bits) || 0,
+    // In a Shared Chat, cheers sent to the other streamers show up here too.
+    fromOtherChannel: Boolean(tags['source-room-id']) && tags['source-room-id'] !== tags['room-id'],
   };
 }
 

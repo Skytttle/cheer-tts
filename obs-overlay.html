@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Cheer TTS overlay</title>
+<!-- Drag this file into OBS. It waits for the bot, so you can open OBS and the bot in either order. -->
+<script>
+  const bot = 'http://127.0.0.1:4747';
+  async function open() {
+    try {
+      await fetch(`${bot}/api/ping`, { mode: 'no-cors', cache: 'no-store' });
+      location.replace(`${bot}/overlay`);
+    } catch {
+      setTimeout(open, 2000);
+    }
+  }
+  open();
+</script>
+</head>
+<body></body>
+</html>

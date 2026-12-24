@@ -1,90 +1,99 @@
-// Ties chat, players, voices and the web pages together.
+// Ties cheers, voices, OBS and the web pages together.
 
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { Config, MAX_SLOTS, newSlot } from './config.js';
+import { fillTemplate } from '../public/template.js';
+import { cleanVoiceName, Config, hasStarterName, MAX_VOICES, newVoice } from './config.js';
 import { ElevenLabs, FALLBACK_MODELS, supportsTags } from './elevenlabs.js';
-import { Pools } from './pools.js';
+import { Obs } from './obs.js';
 import { SpeakerBot } from './speakerbot.js';
 import { containsBlockedWord, estimateSpeechMs, prepareMessage, resolveStyle, stripTags, STYLES } from './text.js';
 import { normalizeChannel, TwitchChat } from './twitch.js';
+import { WindowsVoices } from './windows-voices.js';
 
-const MAX_QUEUE = 20;
+const MAX_RECENT = 100;
 const MAX_LOG = 60;
-const MAX_RECENT = 40;
 const START_TIMEOUT_MS = 12_000;
-const GAP_MS = 250;
+const GAP_MS = 900; // between one message and the next
+const DING_MS = 700; // the built-in alert sound, made in public/link.js
 const MODEL_PREFERENCE = FALLBACK_MODELS.map((m) => m.id);
-const GUEST = 'guest'; // the puppet used by the !tts command
-const FREE_VOICE = { provider: 'browser', id: '' };
-const IMAGE_TYPES = [
-  ['png', (b) => b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))],
-  ['gif', (b) => /^GIF8[79]a$/.test(b.toString('latin1', 0, 6))],
-  ['webp', (b) => b.toString('latin1', 0, 4) === 'RIFF' && b.toString('latin1', 8, 12) === 'WEBP'],
-  ['jpg', (b) => b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff],
-];
+const starts = (...bytes) => (b) => b.subarray(0, bytes.length).equals(Buffer.from(bytes));
+const riff = (kind) => (b) => b.toString('latin1', 0, 4) === 'RIFF' && b.toString('latin1', 8, 12) === kind;
+const FILE_TYPES = {
+  image: {
+    png: starts(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a),
+    gif: (b) => /^GIF8[79]a$/.test(b.toString('latin1', 0, 6)),
+    webp: riff('WEBP'),
+    jpg: starts(0xff, 0xd8, 0xff),
+  },
+  sound: {
+    wav: riff('WAVE'),
+    ogg: starts(0x4f, 0x67, 0x67, 0x53),
+    mp3: (b) => b.toString('latin1', 0, 3) === 'ID3' || (b[0] === 0xff && (b[1] & 0xe0) === 0xe0),
+  },
+};
 
 /** An error whose message is meant for the person using the dashboard. */
 export class UserError extends Error {}
 
 export class App {
-  constructor({ dataDir, elevenBase, twitchUrl, twitchJoinTimeout, port }) {
+  constructor({ dataDir, elevenBase, twitchUrl, twitchJoinTimeout, port, overlayFile = '', windows = new WindowsVoices() }) {
     this.port = port;
-    this.imageDir = join(dataDir, 'images');
-    mkdirSync(this.imageDir, { recursive: true });
+    this.overlayFile = overlayFile;
+    this.pageVersion = ''; // set by the web server
+    this.fileDir = join(dataDir, 'files');
+    mkdirSync(this.fileDir, { recursive: true });
     this.config = new Config(dataDir);
-    this.pools = new Pools();
     this.eleven = new ElevenLabs({ base: elevenBase });
     this.twitch = new TwitchChat({ url: twitchUrl, joinTimeout: twitchJoinTimeout });
     this.speakerbot = new SpeakerBot();
+    this.windows = windows;
+    this.obs = new Obs();
 
     this.clients = new Map(); // id -> { role, ready, send }
-    this.players = new Map(); // slot id -> { login, name, lastMessage }
-    this.audio = new Map(); // queue item id -> MP3 buffer
     this.queue = [];
     this.current = null;
     this.paused = false;
+    this.muted = false;
     this.log = [];
-    this.recent = new Map(); // login -> display name
-    this.cooldowns = new Map(); // login -> time they may use !tts again
+    this.recent = []; // newest first, so a cheer can be played again
     this.status = {
       twitch: { state: 'off', error: '' },
       speakerbot: { state: 'off', error: '' },
       elevenlabs: { state: 'off', error: '', voices: [], models: FALLBACK_MODELS, credits: null },
+      windows: { state: 'off', error: '', voices: [] },
+      obs: { state: 'off', error: '', scenes: [], currentScene: '', added: false },
     };
 
-    this.twitch.on('status', (status) => this.#setStatus('twitch', status));
-    this.speakerbot.on('status', (status) => {
-      this.#setStatus('speakerbot', status);
-      this.#pump();
-    });
+    for (const name of ['twitch', 'speakerbot', 'windows', 'obs']) this[name].on('status', (status) => this.#setStatus(name, status));
+    this.speakerbot.on('status', () => this.#pump());
+    this.obs.on('connected', () => this.#obsConnected());
     this.twitch.on('message', (message) => this.handleChat(message));
-    this.twitch.on('messageDeleted', (id) => this.#dropWhere((item) => id && item.messageId === id));
-    this.twitch.on('chatCleared', () => this.#dropWhere((item) => item.messageId));
-    this.twitch.on('userCleared', (login) => this.#banned(login));
+    this.twitch.on('messageDeleted', (id) => this.#forgetCheers((cheer) => id && cheer.messageId === id));
+    this.twitch.on('chatCleared', () => this.#forgetCheers((cheer) => cheer.messageId));
+    this.twitch.on('userCleared', (login) => this.#forgetCheers((cheer) => cheer.login === login));
   }
 
   start() {
-    if (this.config.values.channel) this.twitch.connect(this.config.values.channel);
+    const { channel, obs } = this.config.values;
+    this.windows.start();
+    if (channel) this.twitch.connect(channel);
+    if (obs.enabled) this.obs.connect(obs);
     this.#connectSpeakerBot();
     this.refreshElevenLabs();
-    this.ticker = setInterval(() => {
-      this.#prune();
-      this.publish();
-    }, 5000);
   }
 
   stop() {
-    clearInterval(this.ticker);
-    clearTimeout(this.publishTimer);
-    clearTimeout(this.creditsTimer);
-    clearTimeout(this.pumpTimer);
-    clearTimeout(this.current?.timer);
+    this.stopped = true;
+    for (const timer of [this.creditsTimer, this.pumpTimer, this.obsTimer, this.current?.timer]) clearTimeout(timer);
     this.current = null;
     this.queue = [];
     this.twitch.disconnect();
     this.speakerbot.disconnect();
+    this.obs.disconnect();
+    this.windows.stop();
     clearTimeout(this.publishTimer);
   }
 
@@ -107,7 +116,7 @@ export class App {
   }
 
   publish() {
-    if (this.publishTimer) return;
+    if (this.publishTimer || this.stopped) return;
     this.publishTimer = setTimeout(() => {
       this.publishTimer = null;
       this.#broadcast('state', this.state());
@@ -115,32 +124,37 @@ export class App {
   }
 
   state() {
-    const { elevenlabs, slots, ...settings } = this.config.values;
-    const active = this.#activeLogins();
+    const { elevenlabs, obs, voices, ...settings } = this.config.values;
     const key = elevenlabs.apiKey;
+    const brief = ({ id, name, bits, text, note }) => ({ id, name, bits, text: stripTags(text), note });
     return {
+      pageVersion: this.pageVersion,
       settings: {
         ...settings,
-        // The key itself never leaves the server, so it can't be leaked by showing the dashboard on stream.
-        elevenlabs: { model: elevenlabs.model, hasKey: Boolean(key), keyHint: key.slice(-4), tags: supportsTags(elevenlabs.model) },
+        // Keys and passwords never leave the server, so showing the dashboard on stream can't leak them.
+        elevenlabs: { model: elevenlabs.model, hasKey: Boolean(key), keyHint: key.slice(-4) },
+        obs: { url: obs.url, enabled: obs.enabled, hasPassword: Boolean(obs.password) },
       },
-      slots: slots.map((slot) => ({
-        ...slot,
-        player: this.players.get(slot.id) ?? null,
-        waiting: this.pools.size(slot.id, active),
-      })),
+      voices,
       status: this.status,
-      queue: this.queue.map(({ id, slotId, name, display }) => ({ id, slotId, name, text: display })),
-      current: this.current && { id: this.current.id, slotId: this.current.slotId, name: this.current.name, text: this.current.display },
+      fonts: this.windows.fonts,
+      queue: this.queue.map(brief),
+      current: this.current && brief(this.current),
+      recent: this.recent.map(brief),
       paused: this.paused,
-      waitingFor: this.paused || this.current || !this.queue.length ? '' : this.#blockedBy(this.queue[0]),
-      overlayOpen: [...this.clients.values()].some((c) => c.role === 'overlay'),
+      muted: this.muted,
+      waiting: !this.paused && !this.current && this.queue.length > 0 && this.#needsPage(this.queue[0]),
+      overlayOpen: this.#overlayOpen(),
       log: this.log,
-      recent: [...this.recent.values()],
       styles: Object.entries(STYLES).map(([id, { label }]) => ({ id, label })),
-      maxSlots: MAX_SLOTS,
+      maxVoices: MAX_VOICES,
       overlayUrl: `http://127.0.0.1:${this.port}/overlay`,
+      overlayFile: this.overlayFile,
     };
+  }
+
+  #overlayOpen() {
+    return [...this.clients.values()].some((client) => client.role === 'overlay');
   }
 
   #note(text, kind = 'info') {
@@ -161,112 +175,62 @@ export class App {
     this.publish();
   }
 
-  // ---------------------------------------------------------------- chat
-
-  #activeLogins() {
-    return new Set([...this.players.values()].map((p) => p.login));
-  }
-
-  #prune() {
-    this.pools.prune(this.config.values.chat.poolMinutes * 60_000);
-    const now = Date.now();
-    for (const [login, until] of this.cooldowns) if (until <= now) this.cooldowns.delete(login);
-  }
+  // ---------------------------------------------------------------- cheers
 
   handleChat(message) {
-    const { chat, ttsCommand, slots } = this.config.values;
-    if (chat.blockedUsers.includes(message.login)) return;
-    this.recent.delete(message.login);
-    this.recent.set(message.login, message.name);
-    if (this.recent.size > MAX_RECENT) this.recent.delete(this.recent.keys().next().value);
+    const { cheers, filters, voices } = this.config.values;
+    if (!message.bits || message.fromOtherChannel || filters.blockedUsers.includes(message.login)) return;
 
-    const typed = message.text.trim();
-    const lower = typed.toLowerCase();
-    const joined = slots.find((slot) => slot.keyword === lower);
-    if (joined) {
-      this.pools.join(joined.id, message.login, message.name);
-      this.publish();
-      return;
-    }
-    if (ttsCommand.enabled && lower.startsWith(`${ttsCommand.command} `)) {
-      this.#handleTtsCommand(message, typed.slice(ttsCommand.command.length + 1));
-      return;
-    }
-    const slot = slots.find((s) => this.players.get(s.id)?.login === message.login);
-    if (!slot || !slot.ttsOn || typed.startsWith('!')) return;
-    this.#say(message, message.text, message.emotes, { slotId: slot.id, voice: slot.voice, style: slot.style });
-  }
+    const ready = prepareMessage(message.text, {
+      bits: message.bits,
+      emotes: message.emotes,
+      stripEmotes: filters.stripEmotes,
+      maxLength: cheers.maxLength,
+      allowTags: filters.allowTags,
+      directions: cheers.viewersChoose,
+      voiceNames: voices.map((voice) => voice.name),
+    });
+    if (!ready.text && !cheers.showEmpty) return; // bits without a message
+    const chosen = voices.find((voice) => voice.name === ready.voice && message.bits >= voice.minBits);
 
-  #handleTtsCommand(message, text) {
-    const { ttsCommand } = this.config.values;
-    const allowed = { everyone: true, subs: message.sub || message.vip, vips: message.vip, mods: message.mod }[ttsCommand.who];
-    if (!allowed) return;
-    if (!message.mod && (this.cooldowns.get(message.login) ?? 0) > Date.now()) return;
-    // Emote positions count from the start of the full message, so shift them past the command.
-    const offset = Array.from(message.text).length - Array.from(message.text.trimStart()).length + Array.from(ttsCommand.command).length + 1;
-    const emotes = message.emotes.replace(/(\d+)-(\d+)/g, (_, a, b) => `${a - offset}-${b - offset}`);
-    if (this.#say(message, text, emotes, { slotId: GUEST, voice: ttsCommand.voice, style: ttsCommand.style })) {
-      this.cooldowns.set(message.login, Date.now() + ttsCommand.cooldown * 1000);
-    }
-  }
-
-  #say(message, text, emotes, { slotId, voice, style }) {
-    const { chat, elevenlabs } = this.config.values;
-    const allowTags = chat.allowTags && voice.provider === 'elevenlabs' && supportsTags(elevenlabs.model);
-    const ready = prepareMessage(text, { emotes, stripEmotes: chat.stripEmotes, maxLength: chat.maxLength, allowTags });
-    if (!ready) return false;
-    if (containsBlockedWord(message.text, chat.blockedWords) || containsBlockedWord(ready.text, chat.blockedWords)) {
-      this.#note(`Skipped a message from ${message.name}: it has a blocked word.`);
-      return false;
-    }
-    const player = this.players.get(slotId);
-    const display = stripTags(ready.text) || ready.text;
-    if (player) player.lastMessage = display;
-    this.#enqueue({
+    const cheer = {
+      id: randomUUID(),
       messageId: message.id,
       login: message.login,
       name: message.name,
-      slotId,
-      voice,
-      style: ready.style ?? resolveStyle(style) ?? '',
-      display,
-      spoken: chat.sayNames ? `${message.name} says: ${ready.text}` : ready.text,
-    });
-    return true;
+      bits: message.bits,
+      text: ready.text,
+      voiceId: chosen?.id ?? 0, // 0 = whichever voice is picked when its turn comes
+      style: ready.style ?? '',
+      note: '',
+    };
+    if ([message.text, ready.text, message.name].some((text) => containsBlockedWord(text, filters.blockedWords))) cheer.note = 'Not read: blocked word';
+    else if (message.bits < cheers.minBits) cheer.note = `Not read: under ${cheers.minBits.toLocaleString('en-US')} bits`;
+    else if (!cheers.on) cheer.note = 'Not read: TTS was off';
+
+    this.recent.unshift(cheer);
+    this.recent.length = Math.min(this.recent.length, MAX_RECENT);
+    if (cheer.note) this.publish();
+    else this.#enqueue(cheer);
   }
 
-  #banned(login) {
-    this.pools.remove(login);
-    this.recent.delete(login);
-    for (const [slotId, player] of this.players) {
-      if (player.login !== login) continue;
-      this.players.delete(slotId);
-      this.#note(`${player.name} was timed out or banned, so they were removed.`);
-    }
-    this.#dropWhere((item) => item.login === login);
-    this.publish();
+  /** A mod deleted the message or timed out the viewer: stop it, and don't offer to replay it. */
+  #forgetCheers(test) {
+    this.recent = this.recent.filter((cheer) => !test(cheer));
+    this.#dropWhere(test);
   }
 
   // ---------------------------------------------------------------- queue
 
-  #enqueue(item) {
-    this.queue.push({ id: randomUUID(), ...item });
-    if (this.queue.length > MAX_QUEUE) this.#forget(this.queue.shift());
+  #enqueue(cheer) {
+    this.queue.push({ ...cheer, id: randomUUID(), note: '', job: null });
+    if (this.current) this.#prepare(this.queue[0]);
     this.publish();
     this.#pump();
   }
 
-  #forget(item) {
-    item.dropped = true;
-    this.audio.delete(item.id);
-  }
-
   #dropWhere(test) {
-    this.queue = this.queue.filter((item) => {
-      if (!test(item)) return true;
-      this.#forget(item);
-      return false;
-    });
+    this.queue = this.queue.filter((item) => !test(item));
     if (this.current && test(this.current)) this.#cutOff();
     this.publish();
   }
@@ -275,118 +239,155 @@ export class App {
   #cutOff() {
     const item = this.current;
     if (!item) return;
-    if (item.sentToSpeakerBot) this.speakerbot.stop();
-    this.#finish(item);
+    if (item.job?.speakerBot) this.speakerbot.stop();
+    this.#finish(item, true);
   }
 
-  #findClient(role) {
-    // Only one page makes the sound, otherwise two open tabs would talk over each other.
-    let found = null;
-    for (const [id, client] of this.clients) if (client.role === role && client.ready) found = id;
-    return found;
+  /** Only one page makes the sound, otherwise OBS and the dashboard would talk over each other. */
+  #findPlayer() {
+    const { output } = this.config.values.audio;
+    const latest = (role) => [...this.clients].filter(([, client]) => client.role === role && client.ready).at(-1)?.[0] ?? null;
+    return output === 'auto' ? (latest('overlay') ?? latest('dashboard')) : latest(output);
   }
 
-  #soundRole(voice) {
-    // The free voices come from the browser itself, which OBS's built-in browser doesn't have.
-    return voice.provider === 'browser' ? 'dashboard' : this.config.values.audio.output;
-  }
-
-  #blockedBy({ voice }) {
-    if (voice.provider === 'speakerbot') return '';
-    const role = this.#soundRole(voice);
-    return this.#findClient(role) ? '' : role;
+  #needsPage(item) {
+    const { provider } = this.#voiceFor(item).voice;
+    return !(provider === 'speakerbot' && this.speakerbot.connected) && !this.#findPlayer();
   }
 
   #pump() {
-    if (this.paused || this.current || !this.queue.length) return;
-    if (this.#blockedBy(this.queue[0])) return this.publish();
-    const item = this.queue.shift();
-    this.current = item;
+    if (this.paused || this.current || !this.queue.length || this.stopped) return;
+    if (this.#needsPage(this.queue[0])) return this.publish();
+    this.current = this.queue.shift();
     this.publish();
-    this.#speak(item);
+    this.#speak(this.current);
   }
 
-  #synthesize(item) {
-    item.synthesis ??= (async () => {
-      const { apiKey, model } = this.config.values.elevenlabs;
-      const audio = await this.eleven.speak({ apiKey, voiceId: item.voice.id, text: item.spoken, style: item.style, model });
-      if (!item.dropped) this.audio.set(item.id, audio);
-      this.#refreshCreditsSoon();
-    })();
-    item.synthesis.catch(() => {}); // reported by #speak when this item's turn comes
-    return item.synthesis;
+  #voiceFor(item) {
+    const { cheers, voices } = this.config.values;
+    if (item.job) return item.job.voice;
+    const wanted = item.voiceId || cheers.voiceId || (item.randomId ??= voices[Math.floor(Math.random() * voices.length)].id);
+    return voices.find((voice) => voice.id === wanted) ?? voices[0];
   }
 
-  async #speak(item) {
+  /** Starts making the sound. The next message in line is made early so there's no long gap. */
+  #prepare(item) {
+    if (item.job) return item.job;
+    const { cheers, elevenlabs } = this.config.values;
+    const voice = this.#voiceFor(item);
+    const actsOutTags = voice.voice.provider === 'elevenlabs' && supportsTags(elevenlabs.model);
+    const job = { voice, audio: null, speakerBot: false, problem: '', speed: 1, pitch: 1 };
+    const spoken = item.say ?? fillTemplate(cheers.spoken, { name: item.name, bits: item.bits, message: item.text });
+    job.spoken = actsOutTags ? spoken : stripTags(spoken);
+    job.ready = this.#makeSound(job, item.style || resolveStyle(voice.style) || '');
+    item.job = job;
+    return job;
+  }
+
+  async #makeSound(job, style) {
+    const { voice, speed, pitch } = job.voice;
+    const plain = stripTags(job.spoken);
+    if (!plain) return; // nothing to say, so it's only shown
     try {
-      if (item.voice.provider === 'elevenlabs') {
-        if (!this.config.values.elevenlabs.apiKey) throw new Error('Add your ElevenLabs API key in Settings to use this voice.');
-        await this.#synthesize(item);
+      if (voice.provider === 'speakerbot') {
+        if (!this.speakerbot.connected) throw new Error("Speaker.bot isn't connected.");
+        job.speakerBot = true;
+        return;
       }
-      if (this.current !== item) return;
-      this.#prepareNext();
-      if (item.voice.provider === 'speakerbot') {
-        const spoken = stripTags(item.spoken);
-        this.speakerbot.speak(item.voice.id, spoken);
-        item.sentToSpeakerBot = true;
-        this.#announce(item, null);
-        // Speaker.bot doesn't report when it's done, so go by the length of the message.
-        item.timer = setTimeout(() => this.#finish(item), estimateSpeechMs(spoken));
+      if (voice.provider === 'elevenlabs') {
+        const { apiKey, model } = this.config.values.elevenlabs;
+        if (!apiKey) throw new Error('Add your ElevenLabs API key in Setup to use that voice.');
+        job.audio = await this.eleven.speak({ apiKey, voiceId: voice.id, text: job.spoken, style, model });
+        Object.assign(job, { speed, pitch }); // the page does these, since not every model can
+        this.#refreshCreditsSoon();
         return;
       }
     } catch (error) {
-      if (this.current !== item) return;
-      const canFallBack = this.config.values.chat.fallback && this.#findClient('dashboard');
-      this.#note(`${error.message}${canFallBack ? ' Used a free voice instead.' : ''}`, 'error');
-      if (!canFallBack) return this.#finish(item);
-      item.voice = FREE_VOICE;
-      item.spoken = stripTags(item.spoken);
+      job.problem = error.message;
     }
-    const client = this.#findClient(this.#soundRole(item.voice));
-    if (!client) {
+    try {
+      const mood = STYLES[style];
+      const voiceId = voice.provider === 'windows' ? voice.id : '';
+      job.audio = await this.windows.speak({ voiceId, text: plain, rate: speed * (mood?.rate ?? 1), pitch: pitch * (mood?.pitch ?? 1) });
+      if (job.problem) job.problem += ' Used a Windows voice instead.';
+    } catch (error) {
+      job.problem = `${job.problem} ${error.message} Showed the message without reading it.`.trim();
+    }
+  }
+
+  /** The voice changed, so anything made early for the queue is out of date. */
+  #remakeQueue() {
+    for (const item of this.queue) item.job = null;
+    if (this.current && this.queue.length) this.#prepare(this.queue[0]);
+  }
+
+  async #speak(item) {
+    let job = this.#prepare(item);
+    await job.ready;
+    if (job.speakerBot && !this.speakerbot.connected && this.current === item) {
+      item.job = null; // Speaker.bot closed since this was prepared
+      job = this.#prepare(item);
+      await job.ready;
+    }
+    if (this.current !== item) return;
+    const player = this.#findPlayer();
+    if (job.audio && !player) {
       // The page closed while the voice was being made: put it back and wait.
       this.current = null;
       this.queue.unshift(item);
       return this.publish();
     }
-    item.playerId = client;
-    item.timer = setTimeout(() => {
-      this.#note("A message didn't start playing, so it was skipped.", 'error');
-      this.#finish(item);
-    }, START_TIMEOUT_MS);
-    this.#announce(item, client);
-  }
+    if (job.problem) this.#note(job.problem, 'error');
+    if (this.queue.length) this.#prepare(this.queue[0]);
 
-  #prepareNext() {
-    const next = this.queue[0];
-    if (next?.voice.provider === 'elevenlabs' && this.config.values.elevenlabs.apiKey) this.#synthesize(next);
-  }
-
-  #announce(item, playerId) {
-    const mood = STYLES[item.style];
+    const { look } = this.config.values;
+    const soundMs = { none: 0, ding: DING_MS, custom: look.soundFile ? look.soundMs : 0 }[look.sound];
+    const talkMs = estimateSpeechMs(job.spoken);
+    item.playerId = player;
     for (const [id, client] of this.clients) {
       client.send('speak', {
         id: item.id,
-        slotId: item.slotId,
         name: item.name,
-        text: item.display,
-        play: id === playerId,
-        audioUrl: item.voice.provider === 'elevenlabs' ? `/audio/${item.id}` : '',
-        browserVoice:
-          item.voice.provider === 'browser'
-            ? { id: item.voice.id, text: stripTags(item.spoken), pitch: mood?.pitch ?? 1, rate: mood?.rate ?? 1 }
-            : null,
+        bits: item.bits,
+        title: item.title ?? null,
+        text: stripTags(item.text),
+        image: job.voice.image,
+        play: id === player,
+        audioUrl: job.audio ? `/audio/${item.id}` : '',
+        speed: job.speed,
+        pitch: job.pitch,
+        effect: job.voice.effect,
+        volume: job.voice.volume,
+        soundMs,
+        talkMs,
+        talking: job.speakerBot,
       });
     }
+    if (job.audio) {
+      item.timer = setTimeout(() => {
+        this.#note("A message didn't start playing, so it was skipped.", 'error');
+        this.#finish(item);
+      }, START_TIMEOUT_MS);
+      return;
+    }
+    // Nothing reports back when Speaker.bot is done, so go by the length of the message.
+    item.timer = setTimeout(() => {
+      if (job.speakerBot && !this.muted && this.speakerbot.connected) this.speakerbot.speak(job.voice.voice.id, job.spoken);
+      item.timer = setTimeout(() => this.#finish(item), talkMs);
+    }, soundMs);
+  }
+
+  audioFor(id) {
+    return this.current?.id === id ? this.current.job?.audio : null;
   }
 
   /** Reports from the page that is playing the sound. */
   playback(clientId, { id, event, durationMs, error }) {
     const item = this.current;
-    if (!item || item.id !== id || item.playerId !== clientId) return;
+    if (!item || item.id !== id || item.playerId !== clientId || !item.job.audio) return;
     if (event === 'started') {
       clearTimeout(item.timer);
-      const expected = Number.isFinite(durationMs) ? Math.min(durationMs, 300_000) + 3000 : estimateSpeechMs(item.spoken) * 3 + 5000;
+      const expected = Number.isFinite(durationMs) ? Math.min(durationMs, 600_000) + 3000 : 60_000;
       item.timer = setTimeout(() => this.#finish(item), expected);
     } else if (event === 'finished') {
       if (error) this.#note(`Couldn't play that message: ${String(error).slice(0, 120)}`, 'error');
@@ -394,12 +395,11 @@ export class App {
     }
   }
 
-  #finish(item) {
+  #finish(item, cut = false) {
     if (this.current !== item) return;
     clearTimeout(item.timer);
     this.current = null;
-    this.#forget(item);
-    this.#broadcast('end', { id: item.id, slotId: item.slotId });
+    this.#broadcast('end', { id: item.id, cut });
     this.publish();
     clearTimeout(this.pumpTimer);
     this.pumpTimer = setTimeout(() => this.#pump(), GAP_MS);
@@ -445,7 +445,7 @@ export class App {
     }
     if (voices.status === 'fulfilled') {
       this.#setStatus('elevenlabs', { state: 'connected', error: '', ...status });
-      if (assign) this.#assignVoices('elevenlabs', status.voices.map((v) => v.id));
+      if (assign) this.#assignFirstVoice('elevenlabs', status.voices);
     } else if (voices.reason.code === 'permission') {
       this.#setStatus('elevenlabs', {
         state: 'connected',
@@ -459,6 +459,7 @@ export class App {
 
   #refreshCreditsSoon() {
     clearTimeout(this.creditsTimer);
+    if (this.stopped) return;
     this.creditsTimer = setTimeout(async () => {
       try {
         const credits = await this.eleven.credits(this.config.values.elevenlabs.apiKey);
@@ -469,127 +470,123 @@ export class App {
     }, 5000);
   }
 
-  /** First-time setup: give each player still on the default voice one of the new ones. */
-  #assignVoices(provider, ids) {
-    if (!ids.length) return;
-    const { slots, ttsCommand } = this.config.values;
-    const untouched = (v) => v.provider === 'browser' && v.id === '';
-    slots.forEach((slot, index) => {
-      if (untouched(slot.voice)) slot.voice = { provider, id: ids[index % ids.length] };
-    });
-    if (untouched(ttsCommand.voice)) ttsCommand.voice = { provider, id: ids[slots.length % ids.length] };
+  /** First-time setup: swap the untouched Windows voice for one of the new ones. */
+  #assignFirstVoice(provider, found) {
+    const untouched = this.config.values.voices.find((v) => hasStarterName(v) && v.voice.provider === 'windows' && v.voice.id === '');
+    if (!found.length || !untouched) return;
+    this.#giveVoice(untouched, provider, found[0]);
     this.config.save();
+    this.#remakeQueue();
     this.publish();
+  }
+
+  #giveVoice(voice, provider, { id, name }) {
+    voice.voice = { provider, id };
+    // "Rachel - calm narrator" -> "rachel", so viewers can type (rachel).
+    const word = cleanVoiceName(name.split(/ [-–—|(]/)[0].replace(/[^\p{L}\p{N}_-]/gu, '').slice(0, 24));
+    if (word && hasStarterName(voice) && !this.#nameTaken(word, voice)) voice.name = word;
+  }
+
+  #nameTaken(name, except) {
+    return this.config.values.voices.some((voice) => voice !== except && voice.name === name);
+  }
+
+  // ---------------------------------------------------------------- OBS
+
+  async #obsConnected() {
+    await this.#lookAtObs().catch((error) => this.#note(error.message, 'error'));
+    // An overlay that opened before the bot did may be stuck on an error page.
+    clearTimeout(this.obsTimer);
+    this.obsTimer = setTimeout(() => {
+      if (!this.#overlayOpen()) this.obs.refresh().catch(() => {});
+    }, 5000);
+  }
+
+  async #lookAtObs() {
+    this.#setStatus('obs', await this.obs.look());
   }
 
   // ---------------------------------------------------------------- dashboard buttons
 
-  #slot(id) {
-    const slot = this.config.values.slots.find((s) => s.id === id);
-    if (!slot) throw new UserError("That player doesn't exist any more.");
-    return slot;
-  }
-
-  #setPlayer(slot, login, name) {
-    for (const [slotId, player] of this.players) if (player.login === login) this.#removePlayer(slotId);
-    this.#removePlayer(slot.id);
-    this.pools.remove(login);
-    this.players.set(slot.id, { login, name, lastMessage: '' });
-    this.#note(`${name} is now player ${slot.id}.`);
-  }
-
-  #removePlayer(slotId) {
-    if (this.players.delete(slotId)) this.#dropWhere((item) => item.slotId === slotId && item.login);
-  }
-
-  #pick(slot) {
-    this.#prune();
-    const excluded = new Set([...this.#activeLogins(), ...this.config.values.chat.blockedUsers]);
-    const picked = this.pools.pick(slot.id, excluded);
-    if (picked) this.#setPlayer(slot, picked.login, picked.name);
-    return Boolean(picked);
+  #voice(id) {
+    const voice = this.config.values.voices.find((v) => v.id === id);
+    if (!voice) throw new UserError("That voice doesn't exist any more.");
+    return voice;
   }
 
   actions = {
-    pick: ({ slotId }) => {
-      const slot = this.#slot(slotId);
-      if (!this.#pick(slot)) throw new UserError(`Nobody is waiting. Ask chat to type ${slot.keyword}.`);
-    },
-    pickAll: () => {
-      const picked = this.config.values.slots.filter((slot) => this.#pick(slot));
-      if (!picked.length) throw new UserError('Nobody is waiting. Ask chat to type a player keyword.');
-    },
-    choose: ({ slotId, name }) => {
-      const slot = this.#slot(slotId);
-      const login = normalizeChannel(name);
-      if (!login) {
-        // People with non-Latin display names: look them up among recent chatters.
-        const known = [...this.recent].find(([, display]) => display === String(name ?? '').trim().replace(/^@/, ''));
-        if (!known) throw new UserError("That doesn't look like a Twitch username.");
-        return this.#setPlayer(slot, ...known);
-      }
-      this.#setPlayer(slot, login, this.recent.get(login) ?? String(name).trim().replace(/^@/, ''));
-    },
-    removePlayer: ({ slotId }) => {
-      this.#removePlayer(this.#slot(slotId).id);
+    updateVoice: ({ voiceId, patch }) => {
+      const voice = this.#voice(voiceId);
+      const name = cleanVoiceName(patch?.name);
+      if (name && this.#nameTaken(name, voice)) throw new UserError(`Another voice is already called ${name}.`);
+      const { image, ...allowed } = patch ?? {}; // images only change through an upload or removeFile
+      const rejected = this.config.updateVoice(voice, allowed);
+      if (['voice', 'style', 'speed', 'pitch'].some((key) => key in allowed)) this.#remakeQueue();
       this.publish();
+      if (rejected.includes('name')) throw new UserError("Names must be one word, and can't be a style like angry or whisper.");
     },
-    clearPool: ({ slotId }) => {
-      this.pools.clear(this.#slot(slotId).id);
-      this.publish();
-    },
-    updateSlot: ({ slotId, patch }) => {
-      const slot = this.#slot(slotId);
-      const keyword = typeof patch?.keyword === 'string' ? patch.keyword.trim().toLowerCase() : null;
-      if (keyword && this.config.values.slots.some((s) => s !== slot && s.keyword === keyword)) {
-        throw new UserError(`Another player already uses ${keyword}.`);
-      }
-      const { image, ...allowed } = patch ?? {}; // images only change through an upload or removeImage
-      const rejected = this.config.updateSlot(slot, allowed);
-      this.publish();
-      if (rejected.includes('keyword')) throw new UserError('Keywords need at least 2 characters and no spaces.');
-    },
-    addSlot: () => {
-      const { slots } = this.config.values;
-      if (slots.length >= MAX_SLOTS) throw new UserError(`You can have up to ${MAX_SLOTS} players.`);
-      const slot = newSlot(slots.length + 1);
-      const { elevenlabs } = this.status;
-      if (elevenlabs.voices.length) slot.voice = { provider: 'elevenlabs', id: elevenlabs.voices[slots.length % elevenlabs.voices.length].id };
-      slots.push(slot);
+    addVoice: () => {
+      const { voices } = this.config.values;
+      if (voices.length >= MAX_VOICES) throw new UserError(`You can have up to ${MAX_VOICES} voices.`);
+      let id = 1;
+      while (voices.some((voice) => voice.id === id)) id++;
+      const voice = newVoice(id);
+      while (this.#nameTaken(voice.name, voice)) voice.name += '2';
+      // Offer a voice nobody is using yet, when there is one.
+      const inUse = new Set(voices.map((v) => v.voice.id));
+      const pick = (provider, list) => {
+        const found = list.find((v) => !inUse.has(v.id));
+        if (found) this.#giveVoice(voice, provider, found);
+        return found;
+      };
+      pick('elevenlabs', this.status.elevenlabs.voices) ||
+        pick('speakerbot', this.config.values.speakerbot.aliases.map((name) => ({ id: name, name }))) ||
+        pick('windows', this.windows.voices.slice(1)); // the first is the default, which '' already means
+      voices.push(voice);
       this.config.save();
       this.publish();
     },
-    removeSlot: () => {
-      const { slots } = this.config.values;
-      if (slots.length <= 1) throw new UserError('You need at least one player.');
-      const slot = slots.pop();
-      this.#removePlayer(slot.id);
-      this.pools.clear(slot.id);
-      this.#deleteImage(slot.image);
+    removeVoice: ({ voiceId }) => {
+      const { voices, cheers } = this.config.values;
+      const voice = this.#voice(voiceId);
+      if (voices.length <= 1) throw new UserError('You need at least one voice.');
+      voices.splice(voices.indexOf(voice), 1);
+      if (cheers.voiceId === voiceId) cheers.voiceId = voices[0].id;
+      this.#deleteFile(voice.image);
       this.config.save();
+      this.#remakeQueue();
       this.publish();
     },
-    removeImage: ({ slotId }) => {
-      const slot = this.#slot(slotId);
-      this.#deleteImage(slot.image);
-      this.config.updateSlot(slot, { image: '' });
-      this.publish();
+    testVoice: ({ voiceId }) => {
+      const { id, name } = this.#voice(voiceId);
+      const say = 'Thanks for the bits! This is my voice.';
+      this.#enqueue({ messageId: '', login: '', name, title: name, bits: 0, text: say, say, voiceId: id, style: '' });
     },
-    testVoice: ({ slotId }) => {
-      const guest = slotId === GUEST;
-      const { voice, style } = guest ? this.config.values.ttsCommand : this.#slot(slotId);
-      const line = 'Hello chat, this is my voice.';
-      const name = guest ? 'Chat' : (this.players.get(slotId)?.name ?? `Player ${slotId}`);
-      this.#enqueue({ messageId: '', login: '', name, slotId, voice, style: resolveStyle(style) ?? '', display: line, spoken: line });
-    },
-    testChat: ({ name, text }) => {
+    testCheer: ({ name, bits, text }) => {
       const login = normalizeChannel(name);
       if (!login) throw new UserError('Enter a Twitch-style username, like test_viewer.');
-      if (typeof text !== 'string' || !text.trim()) throw new UserError('Type a message to test.');
+      const amount = Math.floor(Number(bits));
+      if (!(amount >= 1 && amount <= 1_000_000)) throw new UserError('Enter how many bits to cheer, 1 or more.');
       this.handleChat({
-        id: randomUUID(), login, name: String(name).trim().replace(/^@/, ''), text: text.slice(0, 500), emotes: '', mod: false, vip: false, sub: false,
+        id: randomUUID(), login, name: String(name).trim().replace(/^@/, ''), text: `Cheer${amount} ${String(text ?? '').slice(0, 500)}`, emotes: '', bits: amount, fromOtherChannel: false,
       });
     },
+    replay: ({ id }) => {
+      const cheer = this.recent.find((c) => c.id === id);
+      if (!cheer) throw new UserError('That cheer is no longer available.');
+      cheer.note = '';
+      this.#enqueue(cheer);
+    },
+    editCheer: ({ id, text }) => {
+      const item = this.queue.find((i) => i.id === id);
+      if (!item) throw new UserError("That cheer isn't waiting any more.");
+      if (typeof text !== 'string' || !text.trim()) throw new UserError('Type a message, or remove the cheer instead.');
+      item.text = text.trim().slice(0, 500);
+      item.job = null;
+      if (this.current && this.queue[0] === item) this.#prepare(item);
+      this.publish();
+    },
+    removeCheer: ({ id }) => this.#dropWhere((item) => item.id === id),
     skip: () => this.#cutOff(),
     clearQueue: () => this.#dropWhere(() => true),
     setPaused: ({ paused }) => {
@@ -597,8 +594,54 @@ export class App {
       this.publish();
       this.#pump();
     },
+    setMuted: ({ muted }) => {
+      this.muted = Boolean(muted);
+      if (this.muted && this.current?.job?.speakerBot) this.speakerbot.stop();
+      this.publish();
+    },
     updateSettings: ({ patch }) => this.#updateSettings(patch),
+    resetLook: () => {
+      this.config.resetLook();
+      this.publish();
+    },
     refreshVoices: () => this.refreshElevenLabs(),
+    removeFile: ({ from, voiceId }) => {
+      const { look } = this.config.values;
+      if (from === 'voice') {
+        const voice = this.#voice(voiceId);
+        this.#deleteFile(voice.image);
+        this.config.updateVoice(voice, { image: '' });
+      } else if (from === 'image') {
+        this.#deleteFile(look.image);
+        this.config.update({ look: { image: '' } });
+      } else if (from === 'sound') {
+        this.#deleteFile(look.soundFile);
+        this.config.update({ look: { soundFile: '', soundMs: 0, sound: 'none' } });
+      }
+      this.publish();
+    },
+    connectObs: ({ password, url }) => {
+      const rejected = this.config.update({ obs: { enabled: true, ...(typeof password === 'string' && password && { password }), ...(url && { url }) } });
+      if (rejected.length) throw new UserError('The OBS address should start with ws://');
+      this.obs.connect(this.config.values.obs);
+    },
+    disconnectObs: () => {
+      this.config.update({ obs: { enabled: false, password: '' } });
+      this.obs.disconnect();
+    },
+    addToObs: async ({ scene }) => {
+      try {
+        await this.obs.install({ scene, url: `http://127.0.0.1:${this.port}/overlay`, file: this.overlayFile });
+        await this.#lookAtObs();
+      } catch (error) {
+        throw new UserError(error.message);
+      }
+    },
+    showOverlayFile: () => {
+      if (process.platform !== 'win32' || !this.overlayFile) throw new UserError('Open the bot folder and look for obs-overlay.html.');
+      // Explorer wants this exact form, so Node must not add quotes of its own.
+      spawn('explorer.exe', [`/select,"${this.overlayFile}"`], { windowsVerbatimArguments: true, stdio: 'ignore', detached: true }).on('error', () => {}).unref();
+    },
   };
 
   #updateSettings(patch) {
@@ -608,41 +651,56 @@ export class App {
     if (patch?.speakerbot?.url !== undefined && !/^wss?:\/\/\S+$/i.test(patch.speakerbot.url)) {
       throw new UserError('The Speaker.bot address should start with ws://');
     }
+    if (patch?.cheers?.spoken !== undefined && !String(patch.cheers.spoken).includes('{message}')) {
+      throw new UserError('Keep {message} in there, or the cheer itself would never be read.');
+    }
+    const { obs, look, ...allowed } = patch ?? {};
+    if (look) {
+      const { image, soundFile, soundMs, ...rest } = look; // these only change through uploads
+      allowed.look = rest;
+    }
     const before = structuredClone(this.config.values);
-    const rejected = this.config.update(patch);
+    const rejected = this.config.update(allowed);
     const after = this.config.values;
+    const changed = (pick) => JSON.stringify(pick(before)) !== JSON.stringify(pick(after));
 
     if (after.channel !== before.channel || (patch?.channel && this.status.twitch.state === 'error')) {
-      for (const slot of after.slots) this.pools.clear(slot.id);
-      this.recent.clear();
+      this.recent = [];
       this.twitch.connect(after.channel);
     }
     if (after.elevenlabs.apiKey !== before.elevenlabs.apiKey) this.refreshElevenLabs({ assign: true });
-    if (JSON.stringify(after.speakerbot) !== JSON.stringify(before.speakerbot)) {
+    if (changed((c) => [c.elevenlabs, c.cheers.voiceId, c.cheers.spoken])) this.#remakeQueue();
+    if (changed((c) => c.speakerbot)) {
       if (after.speakerbot.url !== before.speakerbot.url || !after.speakerbot.aliases.length || !before.speakerbot.aliases.length) {
         this.#connectSpeakerBot();
       }
-      if (!before.speakerbot.aliases.length) this.#assignVoices('speakerbot', after.speakerbot.aliases);
+      if (!before.speakerbot.aliases.length) this.#assignFirstVoice('speakerbot', after.speakerbot.aliases.map((name) => ({ id: name, name })));
     }
     this.publish();
     this.#pump();
     if (rejected.length) throw new UserError(`Some settings weren't saved because they aren't valid: ${rejected.join(', ')}`);
   }
 
-  // ---------------------------------------------------------------- images
+  // ---------------------------------------------------------------- uploads
 
-  saveImage(slotId, data) {
-    const slot = this.#slot(slotId);
-    const type = IMAGE_TYPES.find(([, matches]) => matches(data))?.[0];
-    if (!type) throw new UserError('Use a PNG, GIF, WebP or JPG image.');
-    const name = `player${slot.id}-${Date.now()}.${type}`;
-    writeFileSync(join(this.imageDir, name), data);
-    this.#deleteImage(slot.image);
-    this.config.updateSlot(slot, { image: name });
+  /** to: 'image' (the alert's picture), 'voice' (one voice's picture) or 'sound' (the alert sound) */
+  saveFile({ to, voiceId, ms }, data) {
+    const kind = to === 'sound' ? 'sound' : 'image';
+    const type = Object.entries(FILE_TYPES[kind]).find(([, matches]) => matches(data))?.[0];
+    if (!type) throw new UserError(kind === 'sound' ? 'Use an MP3, WAV or OGG sound.' : 'Use a PNG, GIF, WebP or JPG image.');
+    const voice = to === 'voice' ? this.#voice(voiceId) : null;
+    const { look } = this.config.values;
+    const old = voice ? voice.image : kind === 'sound' ? look.soundFile : look.image;
+    const name = `${to}${voice?.id ?? ''}-${Date.now()}.${type}`;
+    writeFileSync(join(this.fileDir, name), data);
+    this.#deleteFile(old);
+    if (voice) this.config.updateVoice(voice, { image: name });
+    else if (kind === 'sound') this.config.update({ look: { sound: 'custom', soundFile: name, soundMs: Number.isFinite(ms) ? ms : 0 } });
+    else this.config.update({ look: { image: name } });
     this.publish();
   }
 
-  #deleteImage(name) {
-    if (name) rmSync(join(this.imageDir, name), { force: true });
+  #deleteFile(name) {
+    if (name) rmSync(join(this.fileDir, name), { force: true });
   }
 }

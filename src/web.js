@@ -1,6 +1,7 @@
 // The local web server behind the dashboard and the OBS overlay.
 
-import { createReadStream } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { createReadStream, readdirSync, readFileSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import http from 'node:http';
 import { extname, join } from 'node:path';
@@ -15,15 +16,21 @@ const TYPES = {
   '.gif': 'image/gif',
   '.webp': 'image/webp',
   '.jpg': 'image/jpeg',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
 };
 const PAGES = { '/': 'dashboard.html', '/overlay': 'overlay.html' };
+const csp = (more = '') => `default-src 'self'; style-src 'self' 'unsafe-inline'${more}; img-src 'self' data:${more}; font-src 'self' data:${more}; frame-ancestors 'self'`;
 const HEADERS = {
   'x-content-type-options': 'nosniff',
   'referrer-policy': 'no-referrer',
-  'content-security-policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'self'",
+  'content-security-policy': csp(),
 };
+// The streamer's own CSS may use web fonts and pictures, so only the overlay may load them.
+const OVERLAY_HEADERS = { 'content-security-policy': csp(' https:') };
 const MAX_JSON = 256 * 1024;
-const MAX_IMAGE = 10 * 1024 * 1024;
+const MAX_FILE = 10 * 1024 * 1024;
 
 function readBody(request, limit) {
   return new Promise((resolve, reject) => {
@@ -45,11 +52,12 @@ function sendJson(response, status, body) {
   response.end(JSON.stringify(body));
 }
 
-async function sendFile(response, file) {
+async function sendFile(response, file, headers = {}) {
   const info = await stat(file).catch(() => null);
   if (!info?.isFile()) return sendJson(response, 404, { error: 'Not found' });
   response.writeHead(200, {
     ...HEADERS,
+    ...headers,
     'content-type': TYPES[extname(file)] ?? 'application/octet-stream',
     'content-length': info.size,
     'cache-control': 'no-cache',
@@ -57,7 +65,16 @@ async function sendFile(response, file) {
   createReadStream(file).pipe(response);
 }
 
+/** Changes whenever the pages do, so tabs and OBS sources left open during an update know to reload. */
+function versionOf(folder) {
+  const hash = createHash('sha256');
+  for (const name of readdirSync(folder).sort()) hash.update(name).update(readFileSync(join(folder, name)));
+  return hash.digest('hex').slice(0, 12);
+}
+
 export function createWebServer(app, { publicDir }) {
+  app.pageVersion = versionOf(publicDir);
+
   async function handle(request, response) {
     // Only answer to our own address, and only take commands from our own pages. Without this,
     // any website open in the streamer's browser could control the bot.
@@ -70,26 +87,28 @@ export function createWebServer(app, { publicDir }) {
     const { pathname } = url;
 
     if (request.method === 'GET') {
-      if (pathname === '/api/ping') return sendJson(response, 200, { app: 'chat-puppets' });
+      if (pathname === '/api/ping') return sendJson(response, 200, { app: 'cheer-tts' });
       if (pathname === '/api/events') return openEvents(request, response, url);
       if (pathname.startsWith('/audio/')) {
-        const audio = app.audio.get(pathname.slice(7));
+        const audio = app.audioFor(pathname.slice(7));
         if (!audio) return sendJson(response, 404, { error: 'Not found' });
-        response.writeHead(200, { ...HEADERS, 'content-type': 'audio/mpeg', 'content-length': audio.length, 'cache-control': 'no-store' });
+        response.writeHead(200, { ...HEADERS, 'content-type': audio.toString('latin1', 0, 4) === 'RIFF' ? 'audio/wav' : 'audio/mpeg', 'content-length': audio.length, 'cache-control': 'no-store' });
         return response.end(audio);
       }
-      const image = pathname.match(/^\/images\/([\w-]+\.(?:png|gif|webp|jpg))$/);
-      if (image) return sendFile(response, join(app.imageDir, image[1]));
-      if (Object.hasOwn(PAGES, pathname)) return sendFile(response, join(publicDir, PAGES[pathname]));
+      const file = pathname.match(/^\/files\/([\w-]+\.(?:png|gif|webp|jpg|mp3|wav|ogg))$/);
+      if (file) return sendFile(response, join(app.fileDir, file[1]));
+      if (Object.hasOwn(PAGES, pathname)) return sendFile(response, join(publicDir, PAGES[pathname]), pathname === '/overlay' ? OVERLAY_HEADERS : {});
       if (/^\/[\w-]+\.(js|css|svg)$/.test(pathname)) return sendFile(response, join(publicDir, pathname.slice(1)));
       return sendJson(response, 404, { error: 'Not found' });
     }
     if (request.method !== 'POST') return sendJson(response, 405, { error: 'Method not allowed' });
 
-    if (pathname === '/api/image') {
-      // An image type here forces browsers to ask permission first, which other sites won't get.
-      if (!/^image\//.test(request.headers['content-type'] ?? '')) return sendJson(response, 415, { error: 'Use a PNG, GIF, WebP or JPG image.' });
-      app.saveImage(Number(url.searchParams.get('slot')), await readBody(request, MAX_IMAGE));
+    if (pathname === '/api/upload') {
+      // These types force browsers to ask permission first, which other sites won't get.
+      if (!/^(image|audio)\//.test(request.headers['content-type'] ?? '')) return sendJson(response, 415, { error: 'Use an image or a sound file.' });
+      const { searchParams } = url;
+      const to = { sound: 'sound', voice: 'voice' }[searchParams.get('to')] ?? 'image';
+      app.saveFile({ to, voiceId: Number(searchParams.get('voice')), ms: Number(searchParams.get('ms')) }, await readBody(request, MAX_FILE));
       return sendJson(response, 200, { ok: true });
     }
     if (!/^application\/json\b/.test(request.headers['content-type'] ?? '')) return sendJson(response, 415, { error: 'Expected JSON' });
@@ -127,7 +146,7 @@ export function createWebServer(app, { publicDir }) {
       if (!(error instanceof UserError)) console.error(error);
       if (response.headersSent) return response.destroy();
       sendJson(response, error instanceof UserError ? 400 : 500, {
-        error: error instanceof UserError ? error.message : 'Something went wrong. Check the Chat Puppets window for details.',
+        error: error instanceof UserError ? error.message : 'Something went wrong. Check the Cheer TTS window for details.',
       });
     });
   });

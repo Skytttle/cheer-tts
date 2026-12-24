@@ -1,12 +1,13 @@
-// Stand-ins for Twitch, Speaker.bot and ElevenLabs.
+// Stand-ins for Twitch, Speaker.bot, OBS, ElevenLabs and the Windows voices.
 
 import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import http from 'node:http';
 
 const listen = (server) => new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
 
 /** Just enough of a WebSocket server for short text messages. */
-export async function fakeWebSocket(onMessage = () => {}) {
+export async function fakeWebSocket(onMessage = () => {}, onOpen = () => {}) {
   const received = [];
   const sockets = new Set();
   const server = http.createServer();
@@ -33,6 +34,7 @@ export async function fakeWebSocket(onMessage = () => {}) {
       }
     });
     socket.on('close', () => sockets.delete(socket));
+    onOpen(send);
     socket.on('error', () => {});
   });
   function send(text) {
@@ -44,6 +46,7 @@ export async function fakeWebSocket(onMessage = () => {}) {
   return {
     url: `ws://127.0.0.1:${port}/`, received, send,
     dropAll: () => sockets.forEach((s) => s.destroy()),
+    closeWith: (code) => sockets.forEach((s) => s.end(Buffer.from([0x88, 2, code >> 8, code & 255]))),
     close: () => { sockets.forEach((s) => s.destroy()); server.close(); },
   };
 }
@@ -89,4 +92,44 @@ export async function fakeElevenLabs({ audio = Buffer.from('fake mp3') } = {}) {
   fake.url = `http://127.0.0.1:${await listen(server)}`;
   fake.close = () => server.close();
   return fake;
+}
+
+/** The parts of OBS's WebSocket server that the bot uses. */
+export async function fakeObs({ password = 'obs-test', desktopAudio = true, inputs = [] } = {}) {
+  const sha256 = (text) => createHash('sha256').update(text).digest('base64');
+  const obs = { inputs, items: [], calls: [] };
+  const answers = {
+    GetSceneList: () => ({ currentProgramSceneName: 'Game', scenes: [{ sceneName: 'Game' }, { sceneName: 'Starting soon' }] }),
+    GetInputList: () => ({ inputs: obs.inputs }),
+    GetSpecialInputs: () => ({ desktop1: desktopAudio ? 'Desktop Audio' : null, desktop2: null }),
+    GetVideoSettings: () => ({ baseWidth: 2560, baseHeight: 1440 }),
+    CreateInput: (d) => { obs.inputs.push({ inputName: d.inputName, inputKind: d.inputKind }); obs.items.push(d.sceneName); return { sceneItemId: 7 }; },
+    CreateSceneItem: (d) => { obs.items.push(d.sceneName); return { sceneItemId: 8 }; },
+    GetSceneItemId: (d) => (obs.items.includes(d.sceneName) ? { sceneItemId: 7 } : null),
+  };
+  const server = await fakeWebSocket((text, send) => {
+    const { op, d } = JSON.parse(text);
+    if (op === 1) {
+      if (d.authentication !== sha256(sha256(password + 'salt') + 'challenge')) return server.closeWith(4009);
+      return send(JSON.stringify({ op: 2, d: { negotiatedRpcVersion: 1 } }));
+    }
+    obs.calls.push([d.requestType, d.requestData]);
+    const responseData = answers[d.requestType] ? answers[d.requestType](d.requestData) : {};
+    send(JSON.stringify({ op: 7, d: { requestId: d.requestId, requestStatus: responseData ? { result: true, code: 100 } : { result: false, code: 600, comment: 'Not found' }, responseData } }));
+  }, (send) => send(JSON.stringify({ op: 0, d: { rpcVersion: 1, authentication: { challenge: 'challenge', salt: 'salt' } } })));
+  return Object.assign(obs, { url: server.url, close: server.close });
+}
+
+export class FakeWindows extends EventEmitter {
+  voices = [{ id: 'modern:David', name: 'David' }, { id: 'modern:Zira', name: 'Zira' }];
+  fonts = ['Arial'];
+  spoken = [];
+  broken = false;
+  start() { this.emit('status', { state: 'connected', error: '', voices: this.voices }); }
+  stop() {}
+  async speak(request) {
+    if (this.broken) throw new Error("The Windows voices aren't available.");
+    this.spoken.push(request);
+    return Buffer.from('RIFF fake wav');
+  }
 }

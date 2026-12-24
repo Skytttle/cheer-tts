@@ -1,51 +1,60 @@
-# Chat Puppets
+# Cheer TTS
 
-A Twitch TTS bot where viewers become characters on your stream. Chat types `!player1` to join, you pick someone at random, and everything they type is read aloud by a puppet that lip-syncs along.
+Text to speech for Twitch cheers, in the style of DougDoug's streams. When someone cheers 300 bits, their message appears on stream and is read out loud, with your own picture bobbing along to the voice.
 
-Inspired by DougDoug's [ChatGodApp](https://github.com/DougDougGithub/ChatGodApp), written from scratch to be easier to set up. There's no Twitch login, no Python, no OBS plugin and nothing to `npm install`.
+It uses the voices built into Windows, so it works straight away. Add ElevenLabs or Speaker.bot for custom voices. There's no Twitch login, no OBS plugin and nothing to `npm install`.
 
 ## Set up
 
-1. Double-click **start.bat**. If Node.js is missing, it offers to install it. The dashboard opens in your browser.
-2. Type your Twitch channel name and click **Connect**.
-3. Add voices (optional, free computer voices work straight away):
-   - **ElevenLabs:** paste an API key. Your cloned and saved voices appear in every voice menu.
-   - **Speaker.bot:** open *Settings > WebSocket Server*, click *Start Server*, and turn on *Auto Start*. Then type your voice alias names into the dashboard.
-4. In OBS, add a **Browser** source with `http://127.0.0.1:4747/overlay`, 1920 x 1080.
+1. On this page, click **Code > Download ZIP** and unzip it somewhere you'll keep it.
+2. Double-click **start.bat**. If Node.js is missing, it offers to install it. The dashboard opens in your browser.
+3. Type your Twitch channel name and click **Connect**.
+4. Drag **obs-overlay.html** from the bot's folder into OBS. In the source's properties, set the size to 1920 x 1080.
 
-On a Mac or Linux, install Node.js 22+ and run `node server.js`.
+Click **Send test cheer** to try it without spending bits. You can open OBS and the bot in either order.
 
-## Use it on stream
+The bot can also add itself to OBS: open **Setup > Let the bot add it for you** on the dashboard.
 
-- Tell chat to type `!player1`, `!player2` or `!player3`. Click **Pick at random** under a player, or **Pick everyone**.
-- Only the picked viewers are read aloud. Swap them whenever you like.
-- Viewers can start a message with a style: `(whisper) i know what you did`
+## Make it yours
 
-  angry, cheerful, crying, excited, hopeful, laughing, sad, sarcastic, shouting, singing, terrified, unfriendly, whispering, random
+Everything updates in OBS as you change it, and the dashboard shows a live preview.
 
-- **Skip** cuts off the current message. **Clear queue** stops everything.
-- **Customize** under each player changes the keyword, color and image. Any PNG or GIF works, and it bounces with the voice.
-- You can have 1 to 6 players.
+- **Look:** drag the alert anywhere. Change the picture or GIF, how it moves, font, sizes, colors, outline, box, border, entrance, how long it stays, and the alert sound. Words can appear as they're spoken. Start from one of five styles, or write your own CSS.
+- **Voices:** up to 24, each with its own style, speed, pitch, volume, effect (echo, cave, radio, robot) and picture. Pick which one reads cheers, or a random one each time.
+- **Cheers:** the smallest cheer to read, what the voice says, the longest message, blocked words and ignored viewers.
 
-To practise offline, use **Try it without going live** on the dashboard.
+## While you're live
 
-## Which voices do styles work with?
+- **TTS is on / off:** while it's off, cheers are listed but not read. You can play them later.
+- **Pause** holds cheers in the queue, where you can **edit** or **remove** them. **Mute** shows them without sound. **Skip** cuts off the current one.
+- **Recent cheers** can be played again, including ones under your minimum.
+- If a mod deletes a cheer or times someone out, it's stopped and removed.
 
-| Voice | Styles |
+## Letting viewers choose the voice
+
+This is off by default, so you're in charge of the voice. Turn it on under **Voices**, and viewers can type:
+
+| Cheer | What happens |
 | --- | --- |
-| ElevenLabs v3 and v4 | Acted out |
-| ElevenLabs Flash and Multilingual | Hinted at by changing speed and expressiveness |
-| Free computer voices | Pitch and speed only |
-| Speaker.bot | Not supported |
+| `Cheer300 (goblin) hello` | Read by the voice you named "goblin" |
+| `Cheer300 (whisper) hello` | Whispered |
+| `Cheer300 (goblin) (angry) hello` | Both |
+
+Each voice can have its own bits price. Styles: angry, cheerful, crying, excited, hopeful, laughing, sad, sarcastic, shouting, singing, terrified, unfriendly, whispering, random. ElevenLabs v3 and v4 act them out, other ElevenLabs models and Windows voices only hint at them, and Speaker.bot voices don't have them.
+
+## Custom voices
+
+- **ElevenLabs:** paste an API key under **Setup**. Your cloned and saved voices appear in every voice menu. It charges per character, and a skipped cheer may still use credits, because the next one in line is prepared early.
+- **Speaker.bot:** open *Settings > WebSocket Server*, click *Start Server* and turn on *Auto Start*. Then type your voice alias names under **Setup**. Speaker.bot plays its own sound and doesn't say when it's done, so the timing is estimated.
+
+If either one stops working, a Windows voice takes over so no cheer is missed.
 
 ## Good to know
 
-- **Credits:** ElevenLabs charges per character. Messages are cut at 200 characters by default (Settings > Chat rules). Skipped messages may still have used credits, because the next one in line is prepared early.
-- **Moderation:** messages your mods delete leave the queue, and timed-out viewers are removed. Add your own blocked words in Settings.
-- **Sound:** voices play through the dashboard tab, so keep it open. OBS records it as desktop audio. You can switch to playing through the overlay instead.
-- **Your API key** is saved in `data/config.json` on this computer and is only sent to ElevenLabs. The dashboard never shows it. Don't share the `data` folder.
-- **Speaker.bot** doesn't say when it has finished talking, so the puppet's mouth is timed by message length.
+- **Sound** plays through OBS when the overlay is open, otherwise through the dashboard.
+- **Keys and passwords** are saved in the `data` folder on your computer. The dashboard never shows them. Don't share that folder.
+- The bot needs Windows for the built-in voices. On a Mac or Linux, install Node.js 22+, run `node server.js`, and use ElevenLabs.
 
 ## For developers
 
-`npm test` runs the tests. Set `PORT` to use a port other than 4747.
+`npm test` runs the tests. Set `PORT` to use a port other than 4747 (then use the web address in OBS instead of the file).

@@ -1,9 +1,9 @@
-// Turns a raw chat message into something safe and pleasant to read aloud.
+// Turns a raw cheer into something safe and pleasant to read aloud.
 
 // Each style works three ways, depending on what the voice can do:
 //   tag      - acted out by ElevenLabs v3/v4 models, e.g. "[whispering] hello"
 //   settings - approximated on older ElevenLabs models by changing the voice sliders
-//   pitch/rate - approximated on the free built-in voices
+//   pitch/rate - approximated on Windows voices
 export const STYLES = {
   angry: { label: 'Angry', tag: 'angry', settings: { stability: 0.25, style: 0.7, speed: 1.1 }, pitch: 0.7, rate: 1.15 },
   cheerful: { label: 'Cheerful', tag: 'cheerful', settings: { stability: 0.35, style: 0.5, speed: 1.05 }, pitch: 1.3, rate: 1.1 },
@@ -63,25 +63,71 @@ function shorten(text, maxLength) {
   return (lastSpace > maxLength * 0.6 ? cut.slice(0, lastSpace) : cut).trim();
 }
 
+// Twitch's standard cheermotes. Channels can add their own, which are worked out from the bits total.
+const CHEERMOTES = new Set(
+  ('cheer cheerwhal biblethump corgo uni showlove party seemsgood pride kappa frankerz heyguys dansgame elegiggle trihard ' +
+    'kreygasm 4head swiftrage notlikethis failfish vohiyo pjsalt mrdestructoid bday ripcheer shamrock doodlecheer bitboss ' +
+    'streamlabs muxy holidaycheer goal anon charity').split(' '),
+);
+
+/** "Cheer100 hello" -> "hello". The amounts always add up to the bits Twitch says were cheered. */
+export function removeCheermotes(text, bits) {
+  const parts = text.split(/(\s+)/);
+  const found = [];
+  parts.forEach((part, index) => {
+    const match = part.match(/^([a-z0-9]*[a-z])([1-9]\d{0,6})$/i);
+    if (match) found.push({ index, amount: Number(match[2]), known: CHEERMOTES.has(match[1].toLowerCase()) });
+  });
+  // Known names first, then the biggest amounts, so "mp3" or "ps5" in the message is left alone.
+  found.sort((a, b) => b.known - a.known || b.amount - a.amount);
+  let left = bits;
+  for (const { index, amount } of found) {
+    if (amount > left) continue;
+    left -= amount;
+    parts[index] = '';
+  }
+  return parts.join('');
+}
+
 /**
- * @returns {{ style: string|null, text: string }|null} null when nothing is left to say.
- *   `text` may still contain [tags] when allowTags is on.
+ * Reads "(goblin) hi", "(angry) hi", "(goblin angry) hi", "(goblin) (angry) hi" and "goblin: hi".
+ * Brackets with anything else in them are part of the message.
  */
-export function prepareMessage(raw, { emotes = '', stripEmotes = true, maxLength = 200, allowTags = false, random } = {}) {
-  let text = stripEmotes ? removeEmotes(raw, emotes) : raw;
-  text = text
+function readDirections(text, voiceNames, random) {
+  let voice = null;
+  let style = null;
+  const asVoice = (word) => (voiceNames.includes(word.toLowerCase()) ? word.toLowerCase() : null);
+  for (let group; (group = text.match(/^\(\s*([^()]{1,60}?)\s*\)\s*/)); text = text.slice(group[0].length)) {
+    const words = group[1].split(/[\s,]+/).map((word) => ({ voice: asVoice(word), style: resolveStyle(word, random) }));
+    if (!words.every((word) => word.voice || word.style)) break;
+    for (const word of words) {
+      if (word.voice) voice = word.voice;
+      else style = word.style;
+    }
+  }
+  const prefix = !voice && text.match(/^([^\s:]{1,24}):\s*/);
+  if (prefix && asVoice(prefix[1])) {
+    voice = asVoice(prefix[1]);
+    text = text.slice(prefix[0].length);
+  }
+  return { voice, style, text };
+}
+
+/**
+ * @returns {{ voice: string|null, style: string|null, text: string }} text is '' when nothing is left to say.
+ *   It may still contain [tags] when allowTags is on.
+ */
+export function prepareMessage(
+  raw,
+  { bits = 0, emotes = '', stripEmotes = true, maxLength = 300, allowTags = false, directions = true, voiceNames = [], random } = {},
+) {
+  const cleaned = removeCheermotes(stripEmotes ? removeEmotes(raw, emotes) : raw, bits)
     .replace(/[\p{Cc}\p{Cf}\p{Co}\p{Cn}]/gu, (c) => (c === '\u200d' ? c : ' '))
     .replace(/\s+/g, ' ')
     .trim();
+  const chosen = directions ? readDirections(cleaned, voiceNames, random) : { voice: null, style: null, text: cleaned };
 
-  let style = null;
-  const prefix = text.match(/^\(\s*([a-z]+)\s*\)\s*/i);
-  if (prefix) {
-    style = resolveStyle(prefix[1], random);
-    if (style) text = text.slice(prefix[0].length);
-  }
-
-  text = text.replace(URL_PATTERN, ' ').replace(/[<>{}]/g, ' ');
+  let text = chosen.text.replace(URL_PATTERN, ' ').replace(/[<>{}]/g, ' ');
   text = allowTags
     ? text.replace(/\[(?![a-z][a-z ,'-]{0,38}\])|(?<!\[[a-z ,'-]{1,39})\]/gi, ' ')
     : text.replace(/\[[^\]]*\]/g, ' ').replace(/[[\]]/g, ' ');
@@ -90,9 +136,8 @@ export function prepareMessage(raw, { emotes = '', stripEmotes = true, maxLength
     .replace(/\s+/g, ' ')
     .trim();
   text = shorten(text, maxLength);
-
-  if (!/[\p{L}\p{N}\p{Extended_Pictographic}?!]/u.test(text)) return null;
-  return { style, text };
+  if (!/[\p{L}\p{N}\p{Extended_Pictographic}?!]/u.test(text)) text = '';
+  return { voice: chosen.voice, style: chosen.style, text };
 }
 
 /** For voices that would read "[laughs]" out loud as a word. */

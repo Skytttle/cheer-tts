@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
 import { App } from '../src/app.js';
 import { createWebServer } from '../src/web.js';
-import { fakeElevenLabs, fakeTwitch, fakeWebSocket } from './helpers/fakes.js';
+import { fakeElevenLabs, fakeObs, fakeTwitch, fakeWebSocket, FakeWindows } from './helpers/fakes.js';
 
 const cleanups = [];
 afterEach(async () => {
@@ -23,11 +23,12 @@ async function until(check, what = 'condition') {
   throw new Error(`Timed out waiting for: ${what}`);
 }
 
-async function setup() {
+async function setup(patch) {
   const twitch = await fakeTwitch();
   const eleven = await fakeElevenLabs();
-  const dataDir = mkdtempSync(join(tmpdir(), 'puppets-'));
-  const app = new App({ dataDir, elevenBase: eleven.url, twitchUrl: twitch.url, twitchJoinTimeout: 500, port: 0 });
+  const windows = new FakeWindows();
+  const dataDir = mkdtempSync(join(tmpdir(), 'cheer-tts-'));
+  const app = new App({ dataDir, elevenBase: eleven.url, twitchUrl: twitch.url, twitchJoinTimeout: 500, port: 0, windows });
   app.start();
   cleanups.push(() => {
     app.stop();
@@ -35,17 +36,21 @@ async function setup() {
     eleven.close();
     rmSync(dataDir, { recursive: true, force: true });
   });
-  return { app, twitch, eleven, dataDir };
+  if (patch) await app.actions.updateSettings({ patch });
+  return { app, twitch, eleven, windows, dataDir, look: () => app.config.values.look };
 }
 
+const withKey = { elevenlabs: { apiKey: 'test-key-1234' } };
+const elevenReady = (app) => until(() => app.status.elevenlabs.state === 'connected', 'elevenlabs');
+
 /** A pretend browser tab. With auto on, it "plays" each message instantly. */
-function openPage(app, role = 'dashboard', { auto = true } = {}) {
+function openPage(app, role = 'overlay', { auto = true } = {}) {
   const id = `page-${Math.random().toString(36).slice(2)}`;
   const events = [];
   app.addClient(id, role, (event, data) => {
     if (event === 'state') return;
     events.push({ event, ...data });
-    if (event === 'speak' && data.play && auto) {
+    if (event === 'speak' && data.play && data.audioUrl && auto) {
       setImmediate(() => {
         app.playback(id, { id: data.id, event: 'started', durationMs: 5 });
         app.playback(id, { id: data.id, event: 'finished' });
@@ -56,208 +61,269 @@ function openPage(app, role = 'dashboard', { auto = true } = {}) {
   return { id, events, spoken: () => events.filter((e) => e.event === 'speak') };
 }
 
-const chat = (login, text, extra = {}) => ({ id: `${login}-${text}`, login, name: login, text, emotes: '', mod: false, vip: false, sub: false, ...extra });
+const cheer = (login, text, bits = 300, extra = {}) => ({
+  id: `${login}-${text}`, login, name: login, text: `Cheer${bits} ${text}`, emotes: '', bits, fromOtherChannel: false, ...extra,
+});
 
-test('full show: join over Twitch chat, get picked, speak with a style', async () => {
-  const { app, twitch, eleven } = await setup();
+test('out of the box: a 300 bit cheer is shown and read by the Windows voice', async () => {
+  const { app, twitch, windows } = await setup({ channel: 'https://twitch.tv/Streamer' });
   const page = openPage(app);
-  await app.actions.updateSettings({ patch: { channel: 'https://twitch.tv/Streamer', elevenlabs: { apiKey: 'test-key-1234' } } });
   await until(() => app.status.twitch.state === 'connected', 'twitch');
-  await until(() => app.status.elevenlabs.state === 'connected', 'elevenlabs');
   assert.ok(twitch.received.includes('JOIN #streamer'));
 
-  // New voices go to players automatically, your own first, and pages are followed.
-  assert.deepEqual(app.config.values.slots.map((s) => s.voice.id), ['clone1', 'stock1', 'clone1']);
-  assert.deepEqual(app.status.elevenlabs.credits, { used: 1500, limit: 10000 });
-
-  const line = (login, text) => twitch.send(`@display-name=${login.toUpperCase()};id=m-${login} :${login}!${login}@x PRIVMSG #streamer :${text}\r\n`);
-  line('ann', '!PLAYER1');
-  line('bob', 'just chatting');
-  await until(() => app.state().slots[0].waiting === 1, 'ann in the pool');
-  app.actions.pick({ slotId: 1 });
-  assert.equal(app.state().slots[0].player.name, 'ANN');
-
-  line('bob', 'nobody picked me');
-  line('ann', '(shout) hello streamer');
+  const line = (tags, text) => twitch.send(`@display-name=Ann;id=m1;room-id=1;${tags} :ann!ann@x PRIVMSG #streamer :${text}\r\n`);
+  line('bits=', 'just chatting, no bits');
+  line('bits=300;source-room-id=2', 'Cheer300 sent to another streamer');
+  line('bits=299', 'Cheer299 not quite enough');
+  line('bits=300', 'cheer200 hello (streamer) cheer100');
   await until(() => page.spoken().length === 1, 'speech');
-  assert.equal(page.spoken()[0].text, 'hello streamer');
-  assert.equal(eleven.spoken.length, 1);
-  assert.equal(eleven.spoken[0].text, '[shouting] hello streamer');
-  assert.equal(eleven.spoken[0].voice, 'clone1');
+  const [event] = page.spoken();
+  assert.deepEqual([event.name, event.bits, event.text, event.play], ['Ann', 300, 'hello (streamer)', true]);
+  assert.deepEqual(windows.spoken, [{ voiceId: '', text: 'hello (streamer)', rate: 1, pitch: 1 }]);
+  assert.deepEqual(app.state().recent.map((c) => c.note), ['', 'Not read: under 300 bits']);
   await until(() => !app.current, 'end');
 });
 
-test('says so when the channel does not exist', async () => {
-  const { app } = await setup();
-  await app.actions.updateSettings({ patch: { channel: 'nosuchchannel' } });
-  await until(() => app.status.twitch.state === 'error', 'channel not found');
-  assert.match(app.status.twitch.error, /nosuchchannel/);
+test('uses ElevenLabs once there is a key, and the streamer picks the voice', async () => {
+  const { app, eleven } = await setup(withKey);
+  await elevenReady(app);
+  const [voice] = app.config.values.voices;
+  assert.deepEqual([voice.name, voice.voice], ['myclone', { provider: 'elevenlabs', id: 'clone1' }], 'your own voices come first');
+  app.actions.addVoice();
+  app.actions.updateVoice({ voiceId: 2, patch: { speed: 1.5, pitch: 0.8, effect: 'cave', style: 'shouting' } });
+  assert.equal(app.config.values.voices[1].name, 'rachel');
+
+  const page = openPage(app);
+  await app.actions.updateSettings({ patch: { cheers: { voiceId: 2 } } });
+  app.handleChat(cheer('ann', '(myclone) hello'));
+  await until(() => page.spoken().length === 1);
+  assert.deepEqual([eleven.spoken[0].voice, eleven.spoken[0].text], ['stock1', '[shouting] (myclone) hello']);
+  const { speed, pitch, effect } = page.spoken()[0];
+  assert.deepEqual([speed, pitch, effect], [1.5, 0.8, 'cave']);
 });
 
-test('reconnects when Twitch drops the connection', async () => {
-  const { app, twitch } = await setup();
+test('viewers can choose a voice when allowed, if they cheer enough', async () => {
+  const { app, windows } = await setup({ cheers: { viewersChoose: true, minBits: 1 } });
+  const page = openPage(app);
+  app.actions.addVoice();
+  app.actions.updateVoice({ voiceId: 2, patch: { name: 'goblin', minBits: 500, speed: 0.5 } });
+  app.handleChat(cheer('ann', '(goblin) cheap', 499));
+  app.handleChat(cheer('ann', '(goblin) (sad) rich', 500));
+  await until(() => page.spoken().length === 2);
+  assert.deepEqual(windows.spoken.map((s) => [s.voiceId, s.text, s.rate]), [['', 'cheap', 1], ['modern:Zira', 'rich', 0.375]]);
+});
+
+test('small, blocked, ignored and switched-off cheers are not read, but can be played by hand', async () => {
+  const { app } = await setup({ cheers: { minBits: 50 }, filters: { blockedWords: ['heck'], blockedUsers: ['@Troll'] } });
+  app.actions.setPaused({ paused: true });
+  app.handleChat(cheer('ann', 'too small', 49));
+  app.handleChat(cheer('bob', 'what the h3ck'));
+  app.handleChat(cheer('heck', 'rude name'));
+  app.handleChat(cheer('troll', 'hi'));
+  app.handleChat(cheer('cat', '')); // bits with no message
+  await app.actions.updateSettings({ patch: { cheers: { on: false } } });
+  app.handleChat(cheer('dan', 'anyone there'));
+  assert.equal(app.queue.length, 0);
+  const { recent } = app.state();
+  assert.deepEqual(recent.map((c) => c.note), ['Not read: TTS was off', 'Not read: blocked word', 'Not read: blocked word', 'Not read: under 50 bits']);
+  app.actions.replay({ id: recent[3].id });
+  assert.equal(app.queue[0].text, 'too small');
+  assert.equal(app.state().recent[3].note, '');
+});
+
+test('says what you tell it to, and can show cheers without a message', async () => {
+  const { app, windows } = await setup({ cheers: { spoken: '{name} gave {bits} bits. {message}', showEmpty: true } });
+  const page = openPage(app);
+  app.handleChat(cheer('Ann', 'hello'));
+  await until(() => page.spoken().length === 1 && !app.current);
+  app.handleChat(cheer('Bob', ''));
+  await until(() => page.spoken().length === 2);
+  assert.deepEqual(windows.spoken.map((s) => s.text), ['Ann gave 300 bits. hello', 'Bob gave 300 bits.']);
+  assert.deepEqual(page.spoken().map((e) => e.text), ['hello', '']);
+  assert.throws(() => app.actions.updateSettings({ patch: { cheers: { spoken: 'thanks' } } }), /Keep \{message\}/);
+});
+
+test('waiting cheers can be edited or removed', async () => {
+  const { app, windows } = await setup();
+  const page = openPage(app, 'overlay', { auto: false });
+  for (const text of ['one', 'two', 'three', 'four']) app.handleChat(cheer('ann', text));
+  await until(() => page.spoken().length === 1 && windows.spoken.length === 2, 'the next one is made early');
+  app.actions.editCheer({ id: app.queue[0].id, text: ' nicer words ' });
+  app.actions.removeCheer({ id: app.queue[1].id });
+  assert.throws(() => app.actions.editCheer({ id: app.queue[0].id, text: ' ' }), /Type a message/);
+  app.playback(page.id, { id: app.current.id, event: 'finished' });
+  await until(() => page.spoken().length === 2);
+  assert.equal(page.spoken()[1].text, 'nicer words');
+  assert.equal(windows.spoken.at(-2).text, 'nicer words');
+  assert.deepEqual(app.queue.map((i) => i.text), ['four']);
+});
+
+test('changing the voice applies to cheers already waiting', async () => {
+  const { app, windows } = await setup();
+  app.actions.addVoice();
+  const page = openPage(app, 'overlay', { auto: false });
+  app.handleChat(cheer('ann', 'one'));
+  app.handleChat(cheer('ann', 'two'));
+  await until(() => page.spoken().length === 1 && windows.spoken.length === 2);
+  await app.actions.updateSettings({ patch: { cheers: { voiceId: 2 } } });
+  assert.deepEqual([windows.spoken[2].text, windows.spoken[2].voiceId], ['two', 'modern:Zira']);
+  app.actions.removeVoice({ voiceId: 2 });
+  assert.equal(app.config.values.cheers.voiceId, 1);
+});
+
+test('a random voice uses all of them, and paid messages are never dropped', async () => {
+  const { app, windows } = await setup({ cheers: { voiceId: 0 } });
+  app.actions.addVoice();
+  const page = openPage(app, 'overlay', { auto: false });
+  for (let i = 0; i < 40; i++) app.handleChat(cheer('ann', `number ${i}`));
+  await until(() => page.spoken().length === 1);
+  assert.equal(app.queue.length, 39);
+  for (let i = 0; i < 30; i++) app.actions.replay({ id: app.recent[i].id });
+  while (app.queue.length > 30) app.actions.removeCheer({ id: app.queue[0].id });
+  for (const item of app.queue) app.actions.editCheer({ id: item.id, text: 'x' });
+  while (app.queue.length > 1) { app.actions.editCheer({ id: app.queue[0].id, text: 'x' }); app.actions.removeCheer({ id: app.queue[0].id }); }
+  assert.equal(new Set(windows.spoken.map((s) => s.voiceId)).size, 2);
+});
+
+test('says so when the channel does not exist, and reconnects when Twitch drops', async () => {
+  const { app, twitch } = await setup({ channel: 'nosuchchannel' });
+  await until(() => app.status.twitch.state === 'error', 'channel not found');
+  assert.match(app.status.twitch.error, /nosuchchannel/);
   await app.actions.updateSettings({ patch: { channel: 'streamer' } });
   await until(() => app.status.twitch.state === 'connected');
   twitch.dropAll();
   await until(() => app.status.twitch.state === 'connecting', 'drop noticed');
   await until(() => app.status.twitch.state === 'connected', 'reconnected');
-  assert.equal(twitch.received.filter((l) => l.startsWith('JOIN')).length, 2);
+  assert.equal(twitch.received.filter((l) => l === 'JOIN #streamer').length, 2);
 });
 
-test('only one page makes the sound, and one message plays at a time', async () => {
+test('OBS makes the sound when it is open, otherwise the dashboard does, never both', async () => {
   const { app } = await setup();
-  const first = openPage(app, 'dashboard', { auto: false });
-  const second = openPage(app, 'dashboard', { auto: false });
-  app.actions.choose({ slotId: 1, name: 'ann' });
-  app.handleChat(chat('ann', 'one'));
-  app.handleChat(chat('ann', 'two'));
-  await until(() => first.spoken().length === 1);
-  assert.deepEqual([first.spoken()[0].play, second.spoken()[0].play], [false, true]);
-  assert.equal(app.queue.length, 1);
-  app.playback(first.id, { id: app.current.id, event: 'finished' }); // not the page playing it
+  app.handleChat(cheer('ann', 'one'));
+  assert.equal(app.state().waiting, true, 'waits for somewhere to play');
+  const dashboard = openPage(app, 'dashboard', { auto: false });
+  await until(() => dashboard.spoken().length === 1);
+  assert.equal(dashboard.spoken()[0].play, true);
+  const overlay = openPage(app, 'overlay', { auto: false });
+  app.handleChat(cheer('ann', 'two'));
+  app.playback(overlay.id, { id: app.current.id, event: 'finished' }); // not the page playing it
   assert.ok(app.current);
-  app.playback(second.id, { id: app.current.id, event: 'finished' });
-  await until(() => second.spoken().length === 2, 'second message');
+  app.playback(dashboard.id, { id: app.current.id, event: 'finished' });
+  await until(() => overlay.spoken().length === 1, 'second message');
+  assert.deepEqual([overlay.spoken()[0].play, dashboard.spoken()[1].play], [true, false]);
+  app.removeClient(overlay.id);
+  assert.equal(app.current, null, 'moves on if the playing page closes');
 });
 
-test('messages wait until a page can play sound', async () => {
-  const { app } = await setup();
-  app.actions.choose({ slotId: 1, name: 'ann' });
-  app.handleChat(chat('ann', 'hello'));
-  assert.equal(app.state().waitingFor, 'dashboard');
-  const page = openPage(app);
-  await until(() => page.spoken().length === 1);
-});
-
-test('moves on if the playing page closes', async () => {
-  const { app } = await setup();
-  const page = openPage(app, 'dashboard', { auto: false });
-  app.actions.choose({ slotId: 1, name: 'ann' });
-  app.handleChat(chat('ann', 'hello'));
-  await until(() => page.spoken().length === 1);
-  app.removeClient(page.id);
-  assert.equal(app.current, null);
-});
-
-test('deleting a message or timing out a player stops them', async () => {
-  const { app, twitch } = await setup();
-  const page = openPage(app, 'dashboard', { auto: false });
-  await app.actions.updateSettings({ patch: { channel: 'streamer' } });
+test('deleting a cheer or timing out the viewer stops it for good', async () => {
+  const { app, twitch } = await setup({ channel: 'streamer' });
+  const page = openPage(app, 'overlay', { auto: false });
   await until(() => app.status.twitch.state === 'connected');
-  app.actions.choose({ slotId: 1, name: 'ann' });
-  for (const text of ['one', 'two', 'three']) app.handleChat(chat('ann', text));
+  for (const text of ['one', 'two', 'three']) app.handleChat(cheer('ann', text));
+  app.handleChat(cheer('bob', 'innocent'));
   await until(() => page.spoken().length === 1);
   twitch.send('@login=ann;target-msg-id=ann-two :tmi.twitch.tv CLEARMSG #streamer :two\r\n');
-  await until(() => app.queue.length === 1, 'deleted');
-  assert.equal(app.queue[0].display, 'three');
+  await until(() => app.queue.length === 2, 'deleted');
+  assert.deepEqual(app.queue.map((i) => i.text), ['three', 'innocent']);
   twitch.send('@ban-duration=600 :tmi.twitch.tv CLEARCHAT #streamer :ann\r\n');
-  await until(() => !app.current && !app.queue.length, 'silenced');
-  assert.equal(app.state().slots[0].player, null);
-  assert.ok(page.events.some((e) => e.event === 'end'));
+  await until(() => app.queue.length === 1 && !app.current, 'silenced');
+  assert.deepEqual(app.state().recent.map((c) => c.name), ['bob']);
+  assert.ok(page.events.some((e) => e.event === 'end' && e.cut));
 });
 
-test('uses a free voice when ElevenLabs runs out of credits', async () => {
-  const { app, eleven } = await setup();
+test('falls back to a Windows voice, and still shows the cheer if that fails too', async () => {
+  const { app, eleven, windows } = await setup(withKey);
   const page = openPage(app);
-  await app.actions.updateSettings({ patch: { elevenlabs: { apiKey: 'test-key-1234' } } });
-  await until(() => app.status.elevenlabs.state === 'connected');
+  await elevenReady(app);
   eleven.fail = { status: 402, body: { detail: { code: 'insufficient_credits' } } };
-  app.actions.choose({ slotId: 1, name: 'ann' });
-  app.handleChat(chat('ann', '(sad) hello'));
+  app.handleChat(cheer('ann', 'hello'));
   await until(() => page.spoken().length === 1);
-  assert.equal(page.spoken()[0].audioUrl, '');
-  assert.equal(page.spoken()[0].browserVoice.text, 'hello');
-  assert.match(app.log[0].text, /out of credits/);
-
+  assert.deepEqual([windows.spoken[0].text, windows.spoken[0].voiceId], ['hello', '']);
+  assert.match(app.log[0].text, /out of credits.*Used a Windows voice/);
   await until(() => !app.current);
-  await app.actions.updateSettings({ patch: { chat: { fallback: false } } });
-  app.handleChat(chat('ann', 'again'));
-  await until(() => !app.current && !app.queue.length);
-  assert.equal(page.spoken().length, 1);
+
+  windows.broken = true;
+  app.handleChat(cheer('ann', 'silent'));
+  await until(() => page.spoken().length === 2);
+  assert.deepEqual([page.spoken()[1].audioUrl, page.spoken()[1].text], ['', 'silent']);
+  assert.match(app.log[0].text, /Showed the message without reading it/);
 });
 
 test('reports a rejected ElevenLabs key', async () => {
-  const { app } = await setup();
-  await app.actions.updateSettings({ patch: { elevenlabs: { apiKey: 'wrong' } } });
+  const { app } = await setup({ elevenlabs: { apiKey: 'wrong' } });
   await until(() => app.status.elevenlabs.state === 'error');
   assert.match(app.status.elevenlabs.error, /didn't accept the API key/);
 });
 
-test('sends messages to Speaker.bot in its documented format', async () => {
-  const { app } = await setup();
+test('Speaker.bot: uses its documented format, stops on skip and falls back when closed', async () => {
+  const { app, windows } = await setup();
   const bot = await fakeWebSocket();
   cleanups.push(bot.close);
-  const page = openPage(app, 'overlay');
+  const page = openPage(app);
   await app.actions.updateSettings({ patch: { speakerbot: { url: bot.url, aliases: ['Goblin', ' King ', 'Goblin'] } } });
   await until(() => app.status.speakerbot.state === 'connected');
-  assert.deepEqual(app.config.values.slots.map((s) => s.voice.id), ['Goblin', 'King', 'Goblin']);
-  app.actions.choose({ slotId: 1, name: 'ann' });
-  app.handleChat(chat('ann', '(angry) hello'));
+  const [voice] = app.config.values.voices;
+  assert.deepEqual([voice.name, voice.voice], ['goblin', { provider: 'speakerbot', id: 'Goblin' }]);
+  app.handleChat(cheer('ann', 'hello'));
   await until(() => bot.received.length === 1);
   const { id, ...request } = JSON.parse(bot.received[0]);
   assert.ok(id);
   assert.deepEqual(request, { request: 'Speak', voice: 'Goblin', message: 'hello', badWordFilter: true });
-  assert.equal(page.spoken()[0].play, false); // Speaker.bot makes the sound, the overlay only animates
+  assert.deepEqual([page.spoken()[0].audioUrl, page.spoken()[0].talking], ['', true]);
   app.actions.skip();
   await until(() => bot.received.length === 2);
   assert.equal(JSON.parse(bot.received[1]).request, 'Stop');
+
+  app.actions.setMuted({ muted: true });
+  app.handleChat(cheer('ann', 'quiet'));
+  await until(() => page.spoken().length === 2);
+  assert.equal(bot.received.length, 2, 'muted cheers are shown, not spoken');
+  app.actions.skip();
+  bot.close();
+  await until(() => app.status.speakerbot.state !== 'connected');
+  app.handleChat(cheer('ann', 'still here'));
+  await until(() => windows.spoken.length === 1);
+  assert.equal(windows.spoken[0].text, 'still here');
 });
 
-test('!tts respects who can use it, the cooldown and emotes', async () => {
+test('connects to OBS and adds itself, without showing the password to pages', async () => {
   const { app } = await setup();
-  app.paused = true;
-  app.handleChat(chat('ann', '!tts off by default'));
-  assert.equal(app.queue.length, 0);
-  await app.actions.updateSettings({ patch: { ttsCommand: { enabled: true, who: 'subs' } } });
-  app.handleChat(chat('ann', '!tts not a sub'));
-  app.handleChat(chat('sue', '!TTS Kappa hello', { sub: true, emotes: '25:5-9' }));
-  app.handleChat(chat('sue', '!tts too soon', { sub: true }));
-  app.handleChat(chat('mod', '!tts one', { mod: true, vip: true }));
-  app.handleChat(chat('mod', '!tts two', { mod: true, vip: true }));
-  assert.deepEqual(app.queue.map((i) => i.display), ['hello', 'one', 'two']);
-  assert.equal(app.queue[0].slotId, 'guest');
-});
-
-test('blocked words, blocked viewers, muted players and the queue limit', async () => {
-  const { app } = await setup();
-  app.paused = true;
-  app.actions.choose({ slotId: 1, name: 'ann' });
-  await app.actions.updateSettings({ patch: { chat: { blockedWords: ['heck'], blockedUsers: ['@Bot'] } } });
-  app.handleChat(chat('ann', 'what the h3ck'));
-  app.handleChat(chat('bot', '!player1'));
-  app.actions.updateSlot({ slotId: 1, patch: { ttsOn: false } });
-  app.handleChat(chat('ann', 'muted'));
-  assert.equal(app.queue.length, 0);
-  assert.equal(app.state().slots[0].waiting, 0);
-  app.actions.updateSlot({ slotId: 1, patch: { ttsOn: true } });
-  for (let i = 0; i < 30; i++) app.handleChat(chat('ann', `message ${i}`));
-  assert.equal(app.queue.length, 20);
-  assert.equal(app.queue[0].display, 'message 10');
+  const obs = await fakeObs();
+  cleanups.push(obs.close);
+  app.actions.connectObs({ url: obs.url, password: 'obs-test' });
+  await until(() => app.status.obs.scenes.length === 2, 'scenes');
+  await app.actions.addToObs({ scene: 'Game' });
+  assert.equal(app.status.obs.added, true);
+  assert.ok(!JSON.stringify(app.state()).includes('obs-test'));
+  app.actions.disconnectObs();
+  await assert.rejects(app.actions.addToObs({ scene: 'Game' }), /isn't connected/);
 });
 
 test('settings survive a restart, bad values are refused and a damaged file is kept', async () => {
   const { app, dataDir } = await setup();
-  await app.actions.updateSettings({ patch: { chat: { maxLength: 120 }, elevenlabs: { apiKey: 'test-key-1234' } } });
-  app.actions.updateSlot({ slotId: 2, patch: { keyword: '!Goblin', color: '#123456', image: '../../secret.png' } });
-  app.actions.addSlot();
-  assert.throws(() => app.actions.updateSlot({ slotId: 1, patch: { keyword: '!goblin' } }), /already uses/);
-  assert.throws(() => app.actions.updateSlot({ slotId: 1, patch: { keyword: 'two words' } }), /no spaces/);
-  assert.throws(() => app.actions.updateSettings({ patch: { audio: { output: 'moon' }, __proto__: { x: 1 } } }), /audio.output/);
+  await app.actions.updateSettings({ patch: { cheers: { maxLength: 120 }, look: { x: 12.5, font: 'Impact', image: '../../secret.png' } } });
+  app.actions.addVoice();
+  app.actions.addVoice();
+  app.actions.updateVoice({ voiceId: 2, patch: { name: ' Goblin ', pitch: 9, image: 'nope.png' } });
+  app.actions.removeVoice({ voiceId: 1 });
+  assert.throws(() => app.actions.updateVoice({ voiceId: 3, patch: { name: 'goblin' } }), /already called/);
+  assert.throws(() => app.actions.updateVoice({ voiceId: 3, patch: { name: 'two words' } }), /one word/);
+  assert.throws(() => app.actions.updateVoice({ voiceId: 3, patch: { name: 'whisper' } }), /one word/);
+  assert.throws(() => app.actions.updateSettings({ patch: { audio: { output: 'moon' } } }), /audio.output/);
+  assert.throws(() => app.actions.updateSettings({ patch: { look: { titleColor: 'red;}' } } }), /titleColor/);
 
-  const again = new App({ dataDir, port: 0 });
-  assert.equal(again.config.values.chat.maxLength, 120);
-  assert.equal(again.config.values.slots.length, 4);
-  assert.equal(again.config.values.slots[1].keyword, '!goblin');
-  assert.equal(again.config.values.slots[1].image, '');
+  const load = () => new App({ dataDir, port: 0, windows: new FakeWindows() }).config.values;
+  const again = load();
+  assert.deepEqual([again.cheers.maxLength, again.look.x, again.look.font, again.look.image], [120, 12.5, 'Impact', '']);
+  assert.deepEqual(again.voices.map((v) => [v.id, v.name, v.pitch, v.image]), [[2, 'goblin', 2, ''], [3, 'voice3', 1, '']]);
 
   writeFileSync(join(dataDir, 'config.json'), '{oops');
-  assert.equal(new App({ dataDir, port: 0 }).config.values.chat.maxLength, 200);
+  assert.equal(load().cheers.maxLength, 300);
   assert.equal(readFileSync(join(dataDir, 'config.json.broken'), 'utf8'), '{oops');
 });
 
 test('web server: serves pages, hides the key and refuses other sites', async () => {
-  const { app } = await setup();
-  await app.actions.updateSettings({ patch: { elevenlabs: { apiKey: 'test-key-1234' } } });
+  const { app, look } = await setup(withKey);
   assert.ok(!JSON.stringify(app.state()).includes('test-key'));
 
   const server = createWebServer(app, { publicDir: join(import.meta.dirname, '..', 'public') });
@@ -268,10 +334,11 @@ test('web server: serves pages, hides the key and refuses other sites', async ()
   const send = (path, options) => fetch(base + path, options).then((r) => r.status);
   const act = (headers, body = '{"type":"skip"}') => send('/api/action', { method: 'POST', headers, body });
 
-  for (const path of ['/', '/overlay', '/dashboard.js', '/link.js', '/puppet.js', '/icon.svg']) assert.equal(await send(path), 200, path);
-  for (const path of ['/server.js', '/data/config.json', '/images/..%2fconfig.json', '/audio/nope']) assert.equal(await send(path), 404, path);
+  for (const path of ['/', '/overlay', '/dashboard.js', '/link.js', '/alert.js', '/template.js', '/icon.svg']) assert.equal(await send(path), 200, path);
+  for (const path of ['/server.js', '/data/config.json', '/files/..%2fconfig.json', '/audio/nope']) assert.equal(await send(path), 404, path);
 
   const json = { 'content-type': 'application/json' };
+  assert.match(app.state().pageVersion, /^[0-9a-f]{12}$/);
   assert.equal(await act({ ...json, origin: base }), 200);
   assert.equal(await act({ ...json, origin: 'https://evil.example' }), 403);
   assert.equal(await act({ 'content-type': 'text/plain' }), 415);
@@ -280,12 +347,20 @@ test('web server: serves pages, hides the key and refuses other sites', async ()
   const rebound = await new Promise((resolve) => http.get({ port, host: '127.0.0.1', path: '/', headers: { host: 'evil.example' } }, (r) => resolve(r.statusCode)));
   assert.equal(rebound, 403);
 
+  const upload = (query, type, body) => send(`/api/upload?${query}`, { method: 'POST', headers: { 'content-type': type }, body });
   const png = Buffer.from('89504e470d0a1a0a00000000', 'hex');
-  const upload = (body) => send('/api/image?slot=1', { method: 'POST', headers: { 'content-type': 'image/png' }, body });
-  assert.equal(await upload(Buffer.from('<svg onload=alert(1)>')), 400);
-  assert.equal(await upload(png), 200);
-  const { image } = app.config.values.slots[0];
-  assert.equal(await send(`/images/${image}`), 200);
-  app.actions.removeImage({ slotId: 1 });
-  assert.equal(await send(`/images/${image}`), 404);
+  assert.equal(await upload('to=image', 'image/png', Buffer.from('<svg onload=alert(1)>')), 400);
+  assert.equal(await upload('to=image', 'text/plain', png), 415);
+  assert.equal(await upload('to=image', 'image/png', png), 200);
+  assert.equal(await upload('to=voice&voice=1', 'image/png', png), 200);
+  assert.equal(await upload('to=sound&ms=1500', 'audio/mpeg', Buffer.from('ID3 pretend mp3')), 200);
+  assert.deepEqual([look().sound, look().soundMs], ['custom', 1500]);
+  const files = [look().image, app.config.values.voices[0].image, look().soundFile];
+  for (const file of files) assert.equal(await send(`/files/${file}`), 200, file);
+  app.actions.resetLook();
+  assert.equal(look().image, files[0], 'resetting the look keeps uploads');
+  app.actions.removeFile({ from: 'image' });
+  app.actions.removeFile({ from: 'voice', voiceId: 1 });
+  app.actions.removeFile({ from: 'sound' });
+  for (const file of files) assert.ok(!existsSync(join(app.fileDir, file)), file);
 });

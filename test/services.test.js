@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import { test } from 'node:test';
 import { buildSpeechRequest, explainError } from '../src/elevenlabs.js';
-import { Pools } from '../src/pools.js';
+import { Obs, SOURCE_NAME } from '../src/obs.js';
 import { normalizeChannel, parseIrcLine, toChatMessage } from '../src/twitch.js';
+import { WindowsVoices } from '../src/windows-voices.js';
+import { fakeObs } from './helpers/fakes.js';
 
 test('accepts channel names, @names and links', () => {
   for (const input of ['Some_One', '@some_one', '#some_one', ' https://www.twitch.tv/Some_One?x=1 ', 'twitch.tv/some_one/videos']) {
@@ -11,10 +14,18 @@ test('accepts channel names, @names and links', () => {
   for (const input of ['', 'a', 'has space', 'emoji😀', undefined]) assert.equal(normalizeChannel(input), '');
 });
 
-test('parses a Twitch chat line', () => {
-  const line = '@badges=moderator/1;display-name=Test\\sUser;emotes=25:0-4;id=abc;mod=1;subscriber=0 :tester!tester@tester.tmi.twitch.tv PRIVMSG #chan :Kappa hello : world';
-  const message = toChatMessage(parseIrcLine(line));
-  assert.deepEqual(message, { id: 'abc', login: 'tester', name: 'Test User', text: 'Kappa hello : world', emotes: '25:0-4', mod: true, vip: true, sub: false });
+test('parses a cheer', () => {
+  const line = '@badges=bits/100;bits=100;display-name=Test\\sUser;emotes=25:9-13;id=abc;room-id=1 :tester!tester@tester.tmi.twitch.tv PRIVMSG #chan :Cheer100 Kappa hello : world';
+  assert.deepEqual(toChatMessage(parseIrcLine(line)), {
+    id: 'abc', login: 'tester', name: 'Test User', text: 'Cheer100 Kappa hello : world', emotes: '25:9-13', bits: 100, fromOtherChannel: false,
+  });
+  assert.equal(toChatMessage(parseIrcLine(':a!a@a PRIVMSG #c :hi')).bits, 0);
+});
+
+test('knows when a Shared Chat cheer went to another streamer', () => {
+  const from = (tags) => toChatMessage(parseIrcLine(`@bits=1;${tags} :a!a@a PRIVMSG #c :Cheer1 hi`)).fromOtherChannel;
+  assert.equal(from('room-id=1;source-room-id=2'), true);
+  assert.equal(from('room-id=1;source-room-id=1'), false);
 });
 
 test('unwraps /me and replies, keeping emote positions right', () => {
@@ -42,16 +53,80 @@ test('explains ElevenLabs errors in both the new and old formats', () => {
   assert.match(explainError(422, { detail: [{ msg: 'bad text' }] }).message, /bad text/);
 });
 
-test('pools forget idle viewers and never pick someone who is already playing', () => {
-  let now = 0;
-  const pools = new Pools({ now: () => now });
-  pools.join(1, 'old', 'Old');
-  now = 100;
-  pools.join(1, 'new', 'New');
-  pools.join(1, 'busy', 'Busy');
-  pools.prune(50);
-  const busy = new Set(['busy']);
-  assert.equal(pools.size(1, busy), 1);
-  assert.deepEqual(pools.pick(1, busy), { login: 'new', name: 'New' });
-  assert.equal(pools.pick(1, busy), null);
+test('OBS: adds the overlay once, fills the canvas and leaves the sound audible', async () => {
+  const fake = await fakeObs();
+  const obs = new Obs();
+  try {
+    const connected = once(obs, 'connected');
+    obs.connect({ url: fake.url, password: 'obs-test' });
+    await connected;
+    assert.deepEqual(await obs.look(), { scenes: ['Starting soon', 'Game'], currentScene: 'Game', added: false });
+    await obs.install({ scene: 'Game', file: 'C:\\bot folder\\obs-overlay.html', url: 'http://127.0.0.1:4747/overlay' });
+    const created = fake.calls.find(([type]) => type === 'CreateInput')[1];
+    assert.deepEqual([created.inputKind, created.inputSettings.local_file, created.inputSettings.width, created.inputSettings.reroute_audio],
+      ['browser_source', 'C:/bot folder/obs-overlay.html', 1920, false]);
+    const { sceneItemTransform } = fake.calls.find(([type]) => type === 'SetSceneItemTransform')[1];
+    assert.deepEqual([sceneItemTransform.boundsWidth, sceneItemTransform.boundsHeight], [2560, 1440]);
+
+    fake.calls.length = 0;
+    await obs.install({ scene: 'Game', url: 'http://127.0.0.1:5000/overlay' });
+    assert.deepEqual(fake.calls.map(([type]) => type).filter((type) => !type.startsWith('Get')), ['SetInputSettings'], 'a second time only updates it');
+    await obs.install({ scene: 'Starting soon', url: 'http://127.0.0.1:5000/overlay' });
+    assert.deepEqual(fake.items, ['Game', 'Starting soon']);
+    assert.equal((await obs.look()).added, true);
+  } finally {
+    obs.disconnect();
+    fake.close();
+  }
+});
+
+test('OBS: sends sound through OBS when it has no desktop audio, and never replaces your own source', async () => {
+  const fake = await fakeObs({ desktopAudio: false });
+  const taken = await fakeObs({ inputs: [{ inputName: SOURCE_NAME, inputKind: 'image_source' }] });
+  const obs = new Obs();
+  try {
+    let connected = once(obs, 'connected');
+    obs.connect({ url: fake.url, password: 'obs-test' });
+    await connected;
+    await obs.install({ scene: 'Game', url: 'http://x/' });
+    assert.equal(fake.calls.find(([type]) => type === 'CreateInput')[1].inputSettings.reroute_audio, true);
+    assert.equal(fake.calls.find(([type]) => type === 'SetInputAudioMonitorType')[1].monitorType, 'OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT');
+    connected = once(obs, 'connected');
+    obs.connect({ url: taken.url, password: 'obs-test' });
+    await connected;
+    await assert.rejects(obs.install({ scene: 'Game', url: 'http://x/' }), /already has something else/);
+  } finally {
+    obs.disconnect();
+    fake.close();
+    taken.close();
+  }
+});
+
+test('OBS: explains a wrong password and stops trying it', async () => {
+  const fake = await fakeObs();
+  const obs = new Obs();
+  try {
+    const failed = new Promise((resolve) => obs.on('status', (status) => status.state === 'error' && resolve(status)));
+    obs.connect({ url: fake.url, password: 'nope' });
+    assert.match((await failed).error, /didn't accept that password/);
+  } finally {
+    obs.disconnect();
+    fake.close();
+  }
+});
+
+test('the real Windows voices make audio, faster when asked', { skip: process.platform !== 'win32' && 'needs Windows' }, async () => {
+  const windows = new WindowsVoices();
+  try {
+    const ready = new Promise((resolve) => windows.on('status', (status) => status.state !== 'starting' && resolve(status)));
+    windows.start();
+    const status = await ready;
+    assert.equal(status.error, '');
+    assert.ok(status.voices.length > 0);
+    const [normal, fast] = await Promise.all([1, 2].map((rate) => windows.speak({ voiceId: '', text: 'Quotes "and" <tags> $(are) `fine` 😀', rate })));
+    assert.equal(normal.toString('latin1', 0, 4), 'RIFF');
+    assert.ok(fast.length < normal.length * 0.75);
+  } finally {
+    windows.stop();
+  }
 });

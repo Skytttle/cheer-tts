@@ -20,14 +20,15 @@ const app = new App({
   elevenBase: process.env.ELEVENLABS_BASE_URL,
   twitchUrl: process.env.TWITCH_WS_URL,
   port,
+  overlayFile: port === 4747 ? join(root, 'obs-overlay.html') : '', // that file looks for the bot on 4747
 });
 const server = createWebServer(app, { publicDir: join(root, 'public') });
 
 server.on('error', async (error) => {
   if (error.code !== 'EADDRINUSE') throw error;
   const other = await fetch(`${address}/api/ping`, { signal: AbortSignal.timeout(2000) }).then((r) => r.json()).catch(() => null);
-  if (other?.app === 'chat-puppets') {
-    console.log('Chat Puppets is already running. Opening the dashboard.');
+  if (other?.app === 'cheer-tts') {
+    console.log('Cheer TTS is already running. Opening the dashboard.');
     openBrowser(address);
     process.exit(0);
   }
@@ -39,7 +40,7 @@ server.on('error', async (error) => {
 server.listen(port, '127.0.0.1', () => {
   app.start();
   console.log(`
-  Chat Puppets is running.
+  Cheer TTS is running.
 
   Dashboard:    ${address}
   OBS overlay:  ${address}/overlay
