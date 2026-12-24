@@ -126,7 +126,10 @@ details > div { display: grid; gap: 10px; padding-top: 10px; }
 .voice > summary::before { content: ''; border: 5px solid transparent; border-left-color: var(--soft); margin-right: -4px; }
 .voice[open] > summary::before { transform: rotate(90deg) translate(2px, 2px); }
 .voice .who { font: 700 18px/1.2 var(--display); }
-.voice .which { flex: 1; min-width: 0; color: var(--soft); font-weight: 400; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.voice .about { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 1px 9px; }
+.voice .keys { color: var(--action); overflow-wrap: anywhere; }
+.voice .keys:empty { display: none; }
+.voice .which { flex-basis: 100%; min-width: 0; color: var(--soft); font-weight: 400; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .voice > div { padding: 2px 0 16px; }
 .state { color: var(--soft); }
 .state.connected { color: var(--good); }

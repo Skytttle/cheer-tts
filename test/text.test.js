@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { containsBlockedWord, prepareMessage, removeCheermotes, removeEmotes, resolveStyle, stripTags, STYLES } from '../src/text.js';
+import { cleanPhrase, containsBlockedWord, prepareMessage, removeCheermotes, removeEmotes, resolveStyle, splitAtKeyWords, stripTags, STYLES } from '../src/text.js';
 import { fillTemplate } from '../public/template.js';
 
-const voiceNames = ['goblin', 'red', 'mr_king'];
-const read = (raw, options) => prepareMessage(raw, { voiceNames, ...options });
-const textOf = (raw, options) => read(raw, options).text;
+const voices = [{ name: 'Goblin', phrases: ['goblin', 'little guy'] }, { name: 'King', phrases: ['mr king'] }, { name: 'Robot', phrases: ['robot2', '<3'] }];
+const textOf = (raw, options) => prepareMessage(raw, { voices, ...options });
+/** What each voice says, like "Goblin whispering: hi". */
+const partsOf = (raw, options) => splitAtKeyWords(textOf(raw, options), voices).map(({ voice, style, text }) => `${[voice?.name, style].filter(Boolean).join(' ')}: ${text}`);
 
 test('takes the cheer itself out of the message, wherever it is', () => {
   const clean = (text, bits) => removeCheermotes(text, bits).replace(/\s+/g, ' ').trim();
@@ -20,25 +21,35 @@ test('takes the cheer itself out of the message, wherever it is', () => {
   assert.equal(clean('i got a ps5', 0), 'i got a ps5');
 });
 
-test('lets viewers choose a voice, a style or both', () => {
-  assert.deepEqual(read('Cheer100 (goblin) hello', { bits: 100 }), { voice: 'goblin', style: null, text: 'hello' });
-  assert.deepEqual(read('(goblin) hello Cheer100', { bits: 100 }), { voice: 'goblin', style: null, text: 'hello' });
-  assert.deepEqual(read('(GOBLIN)(whisper) hi'), { voice: 'goblin', style: 'whispering', text: 'hi' });
-  assert.deepEqual(read('(angry, mr_king) hi'), { voice: 'mr_king', style: 'angry', text: 'hi' });
-  assert.deepEqual(read('Goblin: hi'), { voice: 'goblin', style: null, text: 'hi' });
-  assert.deepEqual(read('(shout) hi'), { voice: null, style: 'shouting', text: 'hi' });
-  assert.ok(read('(random) hi').style in STYLES);
+test('a key word in square brackets changes the voice for the text after it', () => {
+  assert.deepEqual(partsOf('Cheer100 hi [goblin] gold [mr king] never', { bits: 100 }), [': hi', 'Goblin: gold', 'King: never']);
+  assert.deepEqual(partsOf('[goblin] gold Cheer100', { bits: 100 }), ['Goblin: gold']);
+  assert.deepEqual(partsOf('one[GOBLIN]two[ Little   Guy ]three'), [': one', 'Goblin: two', 'Goblin: three']);
+  assert.deepEqual(partsOf('Cheer5 [robot2] beep [<3] boop', { bits: 5 }), ['Robot: beep', 'Robot: boop']);
+  assert.equal(textOf('[goblin] a [mr king] b'), '[goblin] a [mr king] b', 'they stay in the text, so they can be edited');
+  assert.equal(cleanPhrase(' [Evil,  KING] '), 'evil king');
 });
 
-test('leaves other brackets and colons alone', () => {
-  for (const raw of ['(potato) hi', '(goblin potato) hi', 'hello (angry) there', 'note: hi', '(goblin is cool) hi']) {
-    assert.deepEqual(read(raw), { voice: null, style: null, text: raw });
-  }
+test('styles work in square brackets too, with or without a voice', () => {
+  assert.deepEqual(partsOf('[whisper] hi'), ['whispering: hi']);
+  assert.deepEqual(partsOf('[goblin][whisper] hi'), ['Goblin whispering: hi']);
+  assert.deepEqual(partsOf('[whisper] [goblin] hi [angry] no [mr king] stop'), ['Goblin whispering: hi', 'Goblin angry: no', 'King: stop']);
+  assert.ok(splitAtKeyWords('[random] hi', voices)[0].style in STYLES);
+  assert.equal(splitAtKeyWords('[whisper] boo', [{ name: 'Ghost', phrases: ['whisper'] }])[0].voice.name, 'Ghost', "the streamer's own key words win");
   assert.equal(resolveStyle('constructor'), null);
 });
 
-test('reads brackets out loud when viewers may not choose', () => {
-  assert.deepEqual(read('(goblin) hi', { directions: false }), { voice: null, style: null, text: '(goblin) hi' });
+test('unknown key words are left out, and other brackets are read as they are', () => {
+  assert.deepEqual(partsOf('[goblin] hi [potato] there'), ['Goblin: hi there']);
+  assert.deepEqual(partsOf('(goblin) hi, goblin: hi'), [': (goblin) hi, goblin: hi']);
+  assert.deepEqual(partsOf('[goblin hi'), [': goblin hi']);
+  assert.equal(textOf('[goblin] hi [whisper] there', { voices: null }), 'hi there', 'when viewers may not use key words');
+});
+
+test('one cheer cannot ask for hundreds of voices', () => {
+  const parts = splitAtKeyWords('[goblin] a [mr king] b '.repeat(40), voices);
+  assert.equal(parts.length, 12);
+  assert.equal(stripTags(parts.map((p) => p.text).join(' ')), 'a b '.repeat(40).trim(), 'nothing is lost');
 });
 
 test('real cheers seen on Twitch', () => {
@@ -63,7 +74,7 @@ test('removes links, spam and unapproved sound tags', () => {
 });
 
 test('has no text when there is nothing to say', () => {
-  for (const raw of ['', '   ', '...', 'https://a.com', '(sad)', '(goblin)', '[laughs]']) assert.equal(textOf(raw), '', raw);
+  for (const raw of ['', '   ', '...', 'https://a.com', '[sad]', '[goblin]', '[goblin] ... [mr king]', '[laughs]']) assert.equal(textOf(raw), '', raw);
   assert.equal(textOf('Cheer100', { bits: 100 }), '');
   assert.equal(textOf('?'), '?');
 });
@@ -71,6 +82,7 @@ test('has no text when there is nothing to say', () => {
 test('cuts long messages at a word', () => {
   assert.equal(textOf('word '.repeat(100), { maxLength: 52 }), 'word '.repeat(10).trim());
   assert.equal(textOf('ab'.repeat(300), { maxLength: 50 }).length, 50);
+  assert.equal(textOf('hello there [goblin] my good friend', { maxLength: 21 }), 'hello there [goblin] my good', 'key words are free and stay whole');
 });
 
 test('removes emotes by position, counting emoji as one character', () => {

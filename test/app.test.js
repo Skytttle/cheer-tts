@@ -50,10 +50,10 @@ function openPage(app, role = 'overlay', { auto = true } = {}) {
   app.addClient(id, role, (event, data) => {
     if (event === 'state') return;
     events.push({ event, ...data });
-    if (event === 'speak' && data.play && data.audioUrl && auto) {
+    if ((event === 'speak' || event === 'part') && data.play && data.audioUrl && auto) {
       setImmediate(() => {
-        app.playback(id, { id: data.id, event: 'started', durationMs: 5 });
-        app.playback(id, { id: data.id, event: 'finished' });
+        app.playback(id, { id: data.id, part: data.part, event: 'started', durationMs: 5 });
+        app.playback(id, { id: data.id, part: data.part, event: 'finished' });
       });
     }
   });
@@ -88,29 +88,110 @@ test('uses ElevenLabs once there is a key, and the streamer picks the voice', as
   const { app, eleven } = await setup(withKey);
   await elevenReady(app);
   const [voice] = app.config.values.voices;
-  assert.deepEqual([voice.name, voice.voice], ['myclone', { provider: 'elevenlabs', id: 'clone1' }], 'your own voices come first');
+  assert.deepEqual([voice.name, voice.phrases, voice.voice], ['My Clone', ['my clone'], { provider: 'elevenlabs', id: 'clone1' }], 'your own voices come first');
   app.actions.addVoice();
   app.actions.updateVoice({ voiceId: 2, patch: { speed: 1.5, pitch: 0.8, effect: 'cave', style: 'shouting' } });
-  assert.equal(app.config.values.voices[1].name, 'rachel');
+  assert.equal(app.config.values.voices[1].name, 'Rachel');
 
   const page = openPage(app);
   await app.actions.updateSettings({ patch: { cheers: { voiceId: 2 } } });
-  app.handleChat(cheer('ann', '(myclone) hello'));
+  app.handleChat(cheer('ann', '(my clone) hello'));
   await until(() => page.spoken().length === 1);
-  assert.deepEqual([eleven.spoken[0].voice, eleven.spoken[0].text], ['stock1', '[shouting] (myclone) hello']);
+  assert.deepEqual([eleven.spoken[0].voice, eleven.spoken[0].text], ['stock1', '[shouting] (my clone) hello']);
   const { speed, pitch, effect } = page.spoken()[0];
   assert.deepEqual([speed, pitch, effect], [1.5, 0.8, 'cave']);
 });
 
-test('viewers can choose a voice when allowed, if they cheer enough', async () => {
-  const { app, windows } = await setup({ cheers: { viewersChoose: true, minBits: 1 } });
-  const page = openPage(app);
+test('key words switch voices partway through, and the page plays the parts in order', async () => {
+  const { app, windows } = await setup({ cheers: { minBits: 1, spoken: '{name} says {message}!' } });
+  const page = openPage(app, 'overlay', { auto: false });
   app.actions.addVoice();
-  app.actions.updateVoice({ voiceId: 2, patch: { name: 'goblin', minBits: 500, speed: 0.5 } });
-  app.handleChat(cheer('ann', '(goblin) cheap', 499));
-  app.handleChat(cheer('ann', '(goblin) (sad) rich', 500));
-  await until(() => page.spoken().length === 2);
-  assert.deepEqual(windows.spoken.map((s) => [s.voiceId, s.text, s.rate]), [['', 'cheap', 1], ['modern:Zira', 'rich', 0.375]]);
+  app.actions.updateVoice({ voiceId: 2, patch: { phrases: ['Goblin', ' [Evil  Goblin] ', 'goblin', ''], speed: 0.5, effect: 'robot' } });
+  assert.deepEqual(app.config.values.voices[1].phrases, ['goblin', 'evil goblin']);
+  app.handleChat(cheer('Ann', 'give me [evil goblin] gold [voice1] please'));
+  await until(() => page.spoken().length === 1 && windows.spoken.length === 3);
+  assert.deepEqual(windows.spoken.map((s) => [s.voiceId, s.text, s.rate]), [['', 'Ann says give me', 1], ['modern:Zira', 'gold', 0.5], ['', 'please!', 1]]);
+
+  const [first] = page.spoken();
+  assert.deepEqual([first.text, first.from, first.last], ['give me gold please', 0, false], 'viewers never see the key words');
+  assert.equal(app.state().current.text, 'give me [evil goblin] gold [voice1] please', 'but the streamer does');
+  assert.ok(app.audioFor(`${first.id}/2`));
+  assert.equal(app.audioFor(`${first.id}/9`) ?? null, null);
+
+  const parts = () => page.events.filter((e) => e.event === 'part');
+  app.playback(page.id, { id: first.id, part: 0, event: 'finished' });
+  app.playback(page.id, { id: first.id, part: 0, event: 'finished' }); // a repeat must not skip a part
+  await until(() => parts().length === 1);
+  assert.deepEqual([parts()[0].part, parts()[0].effect, parts()[0].from, parts()[0].to, parts()[0].soundMs], [1, 'robot', 8 / 20, 13 / 20, 0]);
+  app.playback(page.id, { id: first.id, part: 1, event: 'finished' });
+  await until(() => parts().length === 2);
+  assert.deepEqual([parts()[1].to, parts()[1].last], [1, true]);
+  assert.ok(app.current);
+  app.playback(page.id, { id: first.id, part: 2, event: 'finished' });
+  assert.equal(app.current, null);
+});
+
+test('key words can cost more bits, be turned off, and be changed in a waiting cheer', async () => {
+  const { app, windows } = await setup({ cheers: { minBits: 1 } });
+  app.actions.addVoice();
+  app.actions.updateVoice({ voiceId: 2, patch: { name: 'Goblin', minBits: 500 } });
+  assert.deepEqual(app.config.values.voices[1].phrases, ['goblin'], 'the key word follows the name until you change it');
+  app.handleChat(cheer('ann', '[goblin] cheap', 499));
+  app.handleChat(cheer('ann', '[goblin] [sad] rich', 500));
+  app.handleChat(cheer('ann', 'plain', 500));
+  app.actions.editCheer({ id: app.queue[2].id, text: 'plain [goblin] fancy' });
+  const page = openPage(app);
+  await until(() => page.spoken().length === 3 && !app.current, 'all three');
+  assert.deepEqual(windows.spoken.map((s) => [s.voiceId, s.text, s.rate]), [['', 'cheap', 1], ['modern:Zira', 'rich', 0.75], ['', 'plain', 1], ['modern:Zira', 'fancy', 1]]);
+
+  await app.actions.updateSettings({ patch: { cheers: { keyWords: false } } });
+  app.handleChat(cheer('ann', '[goblin] nope [whisper] sorry', 500));
+  await until(() => page.spoken().length === 4);
+  assert.deepEqual([windows.spoken.at(-1).voiceId, windows.spoken.at(-1).text], ['', 'nope sorry']);
+});
+
+test('each key word has one voice, and old settings get key words from the names', async () => {
+  const { app, dataDir } = await setup();
+  app.actions.addVoice();
+  app.actions.updateVoice({ voiceId: 1, patch: { phrases: ['goblin', 'king'] } });
+  assert.throws(() => app.actions.updateVoice({ voiceId: 2, patch: { phrases: ['queen', 'KING'] } }), /\[king\] already switches to voice1/);
+  app.actions.updateVoice({ voiceId: 2, patch: { name: 'Goblin' } });
+  assert.deepEqual(app.config.values.voices.map((v) => v.phrases), [['goblin', 'king'], ['zira']]);
+  app.actions.updateVoice({ voiceId: 1, patch: { phrases: [] } });
+
+  const load = () => new App({ dataDir, port: 0, windows: new FakeWindows() }).config.values.voices.map((v) => v.phrases);
+  assert.deepEqual(load(), [[], ['zira']]);
+  writeFileSync(join(dataDir, 'config.json'), JSON.stringify({ voices: [{ id: 1, name: 'Old Name' }] }));
+  assert.deepEqual(load(), [['old name']]);
+});
+
+test('ElevenLabs reads the parts one at a time, and gives up on the rest of a cheer if it is down', async () => {
+  const { app, eleven, windows } = await setup({ ...withKey, cheers: { minBits: 1 } });
+  await elevenReady(app);
+  app.actions.addVoice();
+  const page = openPage(app);
+  app.handleChat(cheer('ann', '[rachel] one [my clone] two [whisper] three'));
+  await until(() => page.spoken().length === 1 && !app.current);
+  assert.deepEqual(eleven.spoken.map((s) => [s.voice, s.text]), [['stock1', 'one'], ['clone1', 'two'], ['clone1', '[whispering] three']]);
+  eleven.fail = { status: 402, body: { detail: { code: 'insufficient_credits' } } };
+  app.handleChat(cheer('ann', '[rachel] four [my clone] five'));
+  await until(() => page.spoken().length === 2 && !app.current);
+  assert.deepEqual(windows.spoken.map((s) => s.text), ['four', 'five']);
+  assert.equal(eleven.failed, 1, 'it was only asked once');
+});
+
+test('skipping stops the parts that are left', async () => {
+  const { app, windows } = await setup();
+  app.actions.addVoice();
+  const page = openPage(app, 'overlay', { auto: false });
+  windows.slow = 30;
+  app.handleChat(cheer('ann', 'one [zira] two [voice1] three [zira] four'));
+  await until(() => page.spoken().length === 1);
+  app.actions.skip();
+  const made = windows.spoken.length;
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.ok(windows.spoken.length <= made + 1 && windows.spoken.length < 4, 'the rest is not made');
+  assert.ok(!page.events.some((e) => e.event === 'part'));
 });
 
 test('small, blocked, ignored and switched-off cheers are not read, but can be played by hand', async () => {
@@ -263,7 +344,7 @@ test('Speaker.bot: uses its documented format, stops on skip and falls back when
   await app.actions.updateSettings({ patch: { speakerbot: { url: bot.url, aliases: ['Goblin', ' King ', 'Goblin'] } } });
   await until(() => app.status.speakerbot.state === 'connected');
   const [voice] = app.config.values.voices;
-  assert.deepEqual([voice.name, voice.voice], ['goblin', { provider: 'speakerbot', id: 'Goblin' }]);
+  assert.deepEqual([voice.name, voice.voice], ['Goblin', { provider: 'speakerbot', id: 'Goblin' }]);
   app.handleChat(cheer('ann', 'hello'));
   await until(() => bot.received.length === 1);
   const { id, ...request } = JSON.parse(bot.received[0]);
@@ -286,6 +367,24 @@ test('Speaker.bot: uses its documented format, stops on skip and falls back when
   assert.equal(windows.spoken[0].text, 'still here');
 });
 
+test('Speaker.bot and other voices can share a cheer', async () => {
+  const { app, windows } = await setup();
+  const bot = await fakeWebSocket();
+  cleanups.push(bot.close);
+  await app.actions.updateSettings({ patch: { speakerbot: { url: bot.url, aliases: ['Goblin'] } } });
+  await until(() => app.status.speakerbot.state === 'connected');
+  app.actions.addVoice();
+  app.actions.updateVoice({ voiceId: 2, patch: { voice: { provider: 'windows', id: 'modern:Zira' }, name: 'Zira' } });
+  const page = openPage(app);
+  app.handleChat(cheer('ann', 'hi [zira] hello'));
+  await until(() => bot.received.length === 1);
+  assert.equal(JSON.parse(bot.received[0]).message, 'hi');
+  assert.ok(!page.events.some((e) => e.event === 'part'), 'waits for Speaker.bot to finish');
+  await until(() => page.events.some((e) => e.event === 'part'), 'the second voice');
+  await until(() => !app.current);
+  assert.deepEqual(windows.spoken.map((s) => s.text), ['hello']);
+});
+
 test('connects to OBS and adds itself, without showing the password to pages', async () => {
   const { app } = await setup();
   const obs = await fakeObs();
@@ -304,18 +403,17 @@ test('settings survive a restart, bad values are refused and a damaged file is k
   await app.actions.updateSettings({ patch: { cheers: { maxLength: 120 }, look: { x: 12.5, font: 'Impact', image: '../../secret.png' } } });
   app.actions.addVoice();
   app.actions.addVoice();
-  app.actions.updateVoice({ voiceId: 2, patch: { name: ' Goblin ', pitch: 9, image: 'nope.png' } });
+  app.actions.updateVoice({ voiceId: 2, patch: { name: ' Evil  Goblin ', pitch: 9, image: 'nope.png' } });
   app.actions.removeVoice({ voiceId: 1 });
-  assert.throws(() => app.actions.updateVoice({ voiceId: 3, patch: { name: 'goblin' } }), /already called/);
-  assert.throws(() => app.actions.updateVoice({ voiceId: 3, patch: { name: 'two words' } }), /one word/);
-  assert.throws(() => app.actions.updateVoice({ voiceId: 3, patch: { name: 'whisper' } }), /one word/);
+  assert.throws(() => app.actions.updateVoice({ voiceId: 3, patch: { name: 'evil goblin' } }), /already called/);
+  assert.throws(() => app.actions.updateVoice({ voiceId: 3, patch: { name: '  ' } }), /Type a name/);
   assert.throws(() => app.actions.updateSettings({ patch: { audio: { output: 'moon' } } }), /audio.output/);
   assert.throws(() => app.actions.updateSettings({ patch: { look: { titleColor: 'red;}' } } }), /titleColor/);
 
   const load = () => new App({ dataDir, port: 0, windows: new FakeWindows() }).config.values;
   const again = load();
   assert.deepEqual([again.cheers.maxLength, again.look.x, again.look.font, again.look.image], [120, 12.5, 'Impact', '']);
-  assert.deepEqual(again.voices.map((v) => [v.id, v.name, v.pitch, v.image]), [[2, 'goblin', 2, ''], [3, 'voice3', 1, '']]);
+  assert.deepEqual(again.voices.map((v) => [v.id, v.name, v.pitch, v.image]), [[2, 'Evil Goblin', 2, ''], [3, 'voice3', 1, '']]);
 
   writeFileSync(join(dataDir, 'config.json'), '{oops');
   assert.equal(load().cheers.maxLength, 300);

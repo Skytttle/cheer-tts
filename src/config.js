@@ -2,7 +2,7 @@
 
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { resolveStyle } from './text.js';
+import { cleanPhrase, resolveStyle } from './text.js';
 import { normalizeChannel } from './twitch.js';
 
 export const MAX_VOICES = 24;
@@ -11,7 +11,8 @@ const STARTER_NAME = 'voice';
 export function newVoice(id) {
   return {
     id,
-    name: `${STARTER_NAME}${id}`, // what viewers type to choose it
+    name: `${STARTER_NAME}${id}`,
+    phrases: [`${STARTER_NAME}${id}`], // the [key words] that switch to it
     voice: { provider: 'windows', id: '' }, // '' is the Windows default voice
     style: '',
     effect: 'none',
@@ -36,7 +37,7 @@ const defaults = () => ({
     on: true,
     minBits: 300,
     voiceId: 1, // 0 = a random one
-    viewersChoose: false,
+    keyWords: true, // "[goblin] hi" is read by the voice with that key word
     spoken: '{message}',
     showEmpty: false,
     maxLength: 300,
@@ -77,11 +78,11 @@ const voice = (v) =>
 const style = (v) => (v === '' || v === 'random' ? v : (resolveStyle(v) ?? undefined));
 const wsUrl = (v) => (typeof v === 'string' && /^wss?:\/\/\S+$/i.test(v.trim()) ? v.trim() : undefined);
 
-/** One word, and not a style, because viewers type both the same way: "(goblin) hi", "(angry) hi". */
 export function cleanVoiceName(v) {
-  const name = typeof v === 'string' ? v.trim().toLowerCase() : '';
-  return /^[\p{L}\p{N}_-]{1,24}$/u.test(name) && !resolveStyle(name) ? name : undefined;
+  return typeof v === 'string' ? Array.from(v.replace(/\s+/g, ' ').trim()).slice(0, 40).join('') || undefined : undefined;
 }
+
+export const cleanPhrases = (v) => (Array.isArray(v) ? [...new Set(v.map(cleanPhrase).filter(Boolean))].slice(0, 20) : undefined);
 
 // Every setting the dashboard may change, with the check it must pass.
 const SCHEMA = {
@@ -94,7 +95,7 @@ const SCHEMA = {
     on: flag,
     minBits: whole(1, 1_000_000),
     voiceId: whole(0, 1_000_000),
-    viewersChoose: flag,
+    keyWords: flag,
     spoken: (v) => (typeof v === 'string' && v.includes('{message}') ? v.trim().slice(0, 200) : undefined),
     showEmpty: flag,
     maxLength: whole(20, 500),
@@ -123,6 +124,7 @@ const SCHEMA = {
 
 const VOICE_SCHEMA = {
   name: cleanVoiceName,
+  phrases: cleanPhrases,
   voice,
   style,
   effect: oneOf('none', 'echo', 'cave', 'radio', 'robot'),
@@ -177,6 +179,7 @@ export class Config {
         used.add(id);
         const character = newVoice(id);
         merge(character, savedVoice, VOICE_SCHEMA);
+        if (!savedVoice?.phrases) character.phrases = cleanPhrases([character.name]); // saved before key words existed
         return character;
       });
     }

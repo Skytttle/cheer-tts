@@ -75,13 +75,25 @@ export class Alert {
     if (this.#shown) this.#fill(this.#shown);
   }
 
-  #fill(cheer) {
-    const look = this.#look;
-    this.#shown = cheer;
-    const image = cheer.image || look.image;
+  #showImage() {
+    const image = this.#shown.image || this.#look.image;
     this.image.hidden = !image;
     const source = image ? `/files/${image}` : '';
     if (this.image.getAttribute('src') !== source) image ? this.image.setAttribute('src', source) : this.image.removeAttribute('src');
+  }
+
+  /** Another voice takes over partway through, with its own picture if it has one. */
+  changeVoice({ image }) {
+    if (!this.#shown) return;
+    this.#shown = { ...this.#shown, image };
+    this.#showImage();
+    this.#fit();
+  }
+
+  #fill(cheer) {
+    const look = this.#look;
+    this.#shown = cheer;
+    this.#showImage();
     this.title.textContent = cheer.title ?? fillTemplate(look.title, { name: cheer.name, bits: cheer.bits, message: cheer.text });
     const text = look.showMessage ? cheer.text : '';
     this.message.replaceChildren();

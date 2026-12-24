@@ -15,6 +15,7 @@ if (new URLSearchParams(location.search).has('preview')) {
       alert.setLook(settings.look);
     },
     onSpeak: (event) => alert.show(event),
+    onPart: (event) => alert.changeVoice(event),
     onEnd: ({ cut }) => (cut ? alert.hide() : alert.hideAfter(staySeconds)),
   });
   const frame = (now) => {

@@ -1,4 +1,5 @@
 import { action, connect } from '/link.js';
+import { stripTags } from '/template.js';
 
 const $ = (id) => document.getElementById(id);
 const voiceViews = new Map(); // voice id -> its controls
@@ -252,7 +253,7 @@ function buildLook() {
 const preview = () => $('preview').contentWindow?.alertView ?? null;
 const sampleCheer = () => {
   const { name, bits, text } = $('testCheer').elements;
-  return { name: name.value || 'test_viewer', bits: Number(bits.value) || 300, text: text.value, title: null, image: state.voices.find((v) => v.id === state.settings.cheers.voiceId)?.image ?? '' };
+  return { name: name.value || 'test_viewer', bits: Number(bits.value) || 300, text: stripTags(text.value), title: null, image: state.voices.find((v) => v.id === state.settings.cheers.voiceId)?.image ?? '' };
 };
 let performing = false;
 /** Between cheers the preview shows a sample, so there's always something to adjust. */
@@ -360,6 +361,7 @@ const EFFECTS = [['none', 'None'], ['echo', 'Echo'], ['cave', 'Cave'], ['radio',
 
 function createVoice(id) {
   const update = (patch, done) => run('updateVoice', { voiceId: id, patch }, done);
+  const saved = () => state.voices.find((v) => v.id === id);
   const timers = {};
   const soon = (key) => (value) => {
     clearTimeout(timers[key]);
@@ -371,6 +373,7 @@ function createVoice(id) {
   };
   const view = {
     who: h('span', { className: 'who' }),
+    keys: h('span', { className: 'keys' }),
     which: h('span', { className: 'which' }),
     voice: choose('voice', parseVoice),
     style: choose('style'),
@@ -378,8 +381,12 @@ function createVoice(id) {
     speed: slider({ min: 0.5, max: 2, step: 0.05 }, soon('speed')),
     pitch: slider({ min: 0.5, max: 2, step: 0.05 }, soon('pitch')),
     volume: slider({ min: 0, max: 2, step: 0.05 }, soon('volume')),
-    name: h('input', { spellcheck: false, maxLength: 24, onchange: async () => {
-      if (!(await update({ name: view.name.value }, 'Saved'))) view.name.value = state.voices.find((v) => v.id === id).name;
+    phrases: h('input', { spellcheck: false, autocomplete: 'off', placeholder: 'goblin, evil goblin', onchange: async () => {
+      const phrases = view.phrases.value.split(/[,\]]/); // "[one] [two]" works as well as "one, two"
+      if (!(await update({ phrases }, 'Key words saved'))) view.phrases.value = saved().phrases.join(', ');
+    } }),
+    name: h('input', { spellcheck: false, maxLength: 40, onchange: async () => {
+      if (!(await update({ name: view.name.value }, 'Saved'))) view.name.value = saved().name;
     } }),
     minBits: h('input', { type: 'number', min: 1, max: 1_000_000, onchange: () => update({ minBits: Number(view.minBits.value) }, 'Saved') }),
     pasted: h('input', { placeholder: 'Paste a voice ID', spellcheck: false, onchange: async () => {
@@ -390,14 +397,18 @@ function createVoice(id) {
     removeImage: h('button', { textContent: 'Remove image', onclick: () => run('removeFile', { from: 'voice', voiceId: id }) }),
     remove: h('button', { textContent: 'Remove this voice', onclick: () => run('removeVoice', { voiceId: id }) }),
   };
-  view.minBitsRow = pair('Bits to choose it', view.minBits);
+  view.keyWordRows = [
+    pair('Key words', view.phrases),
+    h('p', { className: 'help', textContent: 'What viewers type in square brackets to switch to this voice. Separate them with commas.' }),
+    pair('Bits needed', view.minBits),
+  ];
   view.pastedRow = pair('ElevenLabs ID', view.pasted);
   view.onlyOurs = h('p', { className: 'help', textContent: 'Speaker.bot plays its own sound, so change its speed, pitch and effects there.' });
   view.sound = [pair('Style', view.style), pair('Effect', view.effect), pair('Speed', view.speed.element), pair('Pitch', view.pitch.element), pair('Volume', view.volume.element)];
   view.element = h('details', { className: 'voice' },
-    h('summary', {}, view.who, view.which, h('button', { type: 'button', textContent: 'Test', onclick: (event) => { event.preventDefault(); run('testVoice', { voiceId: id }); } })),
+    h('summary', {}, h('span', { className: 'about' }, view.who, view.keys, view.which), h('button', { type: 'button', textContent: 'Test', onclick: (event) => { event.preventDefault(); run('testVoice', { voiceId: id }); } })),
     h('div', {},
-      pair('Name', view.name), pair('Voice', view.voice), view.pastedRow, view.onlyOurs, ...view.sound, view.minBitsRow,
+      pair('Name', view.name), ...view.keyWordRows, pair('Voice', view.voice), view.pastedRow, view.onlyOurs, ...view.sound,
       h('div', { className: 'row' }, view.thumb, uploadButton('Its own image', IMAGES, `to=voice&voice=${id}`), view.removeImage),
       h('div', {}, view.remove)));
   fillSelect(view.effect, EFFECTS);
@@ -412,7 +423,7 @@ function renderVoices() {
     view.element.remove();
     voiceViews.delete(id);
   }
-  const { viewersChoose, voiceId, minBits } = state.settings.cheers;
+  const { keyWords, voiceId, minBits } = state.settings.cheers;
   for (const voice of state.voices) {
     let view = voiceViews.get(voice.id);
     if (!view) {
@@ -421,11 +432,12 @@ function renderVoices() {
     }
     const isSpeakerBot = voice.voice.provider === 'speakerbot';
     view.who.textContent = voice.name;
+    view.keys.textContent = keyWords ? voice.phrases.map((phrase) => `[${phrase}]`).join(' ') : '';
     view.which.textContent = describeVoice(voice.voice) + (voice.id === voiceId ? ', used for cheers' : '');
     view.removeImage.hidden = view.thumb.hidden = !voice.image;
     if (voice.image && view.thumb.dataset.file !== voice.image) view.thumb.src = `/files/${(view.thumb.dataset.file = voice.image)}`;
     view.remove.disabled = state.voices.length <= 1;
-    view.minBitsRow.hidden = !viewersChoose;
+    for (const row of view.keyWordRows) row.hidden = !keyWords;
     view.pastedRow.hidden = !state.settings.elevenlabs.hasKey;
     view.onlyOurs.hidden = !isSpeakerBot;
     for (const row of view.sound) row.hidden = isSpeakerBot;
@@ -434,13 +446,16 @@ function renderVoices() {
     setValue(view.effect, voice.effect);
     for (const key of ['speed', 'pitch', 'volume']) view[key].set(voice[key]);
     setValue(view.name, voice.name);
+    setValue(view.phrases, voice.phrases.join(', '));
     setValue(view.minBits, voice.minBits);
   }
   renderVoices.done = true;
   fillSelect($('cheerVoice'), [...state.voices.map((v) => [String(v.id), v.name]), ['0', 'A random one each time']], String(voiceId));
-  $('chooseHelp').replaceChildren(...(viewersChoose
-    ? ['They start their cheer with a name or style, like ', h('code', { textContent: `Cheer${minBits} (${state.voices[0].name}) hello` }), ' or ', h('code', { textContent: `Cheer${minBits} (whisper) hello` }), '.']
-    : ["You pick the voice for everyone, under the preview."]));
+  const examples = state.voices.filter((v) => v.phrases.length).slice(0, 2).map((v, index) => `[${v.phrases[0]}] ${['hello', 'goodbye'][index]}`);
+  $('keyWordHelp').replaceChildren(...(keyWords
+    ? ['Everything after a key word is read in that voice, until the next one. Text before the first one uses your voice for cheers.',
+      ...(examples.length ? [' For example: ', h('code', { textContent: `Cheer${minBits} ${examples.join(' ')}` })] : [])]
+    : ['Every cheer is read in your voice for cheers, which you pick under the preview.']));
   $('addVoice').disabled = state.voices.length >= state.maxVoices;
 }
 
@@ -700,6 +715,7 @@ const link = connect('dashboard', {
     showSample.last = '';
     preview()?.show(event);
   },
+  onPart: (event) => preview()?.changeVoice(event),
   onEnd({ cut }) {
     preview()?.hideAfter(cut ? 0 : state.settings.look.staySeconds, showSample);
   },

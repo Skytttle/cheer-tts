@@ -58,7 +58,7 @@ export const fakeTwitch = () => fakeWebSocket((text, send) => {
 
 export async function fakeElevenLabs({ audio = Buffer.from('fake mp3') } = {}) {
   const spoken = [];
-  const fake = { spoken, fail: null };
+  const fake = { spoken, fail: null, failed: 0 };
   const server = http.createServer(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
@@ -82,7 +82,7 @@ export async function fakeElevenLabs({ audio = Buffer.from('fake mp3') } = {}) {
     }
     if (url.pathname === '/v1/user/subscription') return json(200, { character_count: 1500, character_limit: 10000 });
     if (url.pathname.startsWith('/v1/text-to-speech/')) {
-      if (fake.fail) return json(fake.fail.status, fake.fail.body);
+      if (fake.fail) return fake.failed++, json(fake.fail.status, fake.fail.body);
       spoken.push({ voice: url.pathname.split('/').pop(), ...JSON.parse(Buffer.concat(chunks)) });
       response.writeHead(200, { 'content-type': 'audio/mpeg' });
       return response.end(audio);
@@ -125,11 +125,13 @@ export class FakeWindows extends EventEmitter {
   fonts = ['Arial'];
   spoken = [];
   broken = false;
+  slow = 0; // milliseconds
   start() { this.emit('status', { state: 'connected', error: '', voices: this.voices }); }
   stop() {}
   async speak(request) {
     if (this.broken) throw new Error("The Windows voices aren't available.");
     this.spoken.push(request);
+    if (this.slow) await new Promise((resolve) => setTimeout(resolve, this.slow));
     return Buffer.from('RIFF fake wav');
   }
 }

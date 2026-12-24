@@ -20,7 +20,7 @@ The bot can also add itself to OBS: open **Setup > Let the bot add it for you** 
 Everything updates in OBS as you change it, and the dashboard shows a live preview.
 
 - **Look:** drag the alert anywhere. Change the picture or GIF, how it moves, font, sizes, colors, outline, box, border, entrance, how long it stays, and the alert sound. Words can appear as they're spoken. Start from one of five styles, or write your own CSS.
-- **Voices:** up to 24, each with its own style, speed, pitch, volume, effect (echo, cave, radio, robot) and picture. Pick which one reads cheers, or a random one each time.
+- **Voices:** up to 24, each with its own key words, style, speed, pitch, volume, effect (echo, cave, radio, robot) and picture. Pick which one reads cheers, or a random one each time.
 - **Cheers:** the smallest cheer to read, what the voice says, the longest message, blocked words and ignored viewers.
 
 ## While you're live
@@ -30,17 +30,23 @@ Everything updates in OBS as you change it, and the dashboard shows a live previ
 - **Recent cheers** can be played again, including ones under your minimum.
 - If a mod deletes a cheer or times someone out, it's stopped and removed.
 
-## Letting viewers choose the voice
+## Key words that switch voices
 
-This is off by default, so you're in charge of the voice. Turn it on under **Voices**, and viewers can type:
+Viewers can type a key word in square brackets, and everything after it is read in that voice until the next key word:
 
-| Cheer | What happens |
-| --- | --- |
-| `Cheer300 (goblin) hello` | Read by the voice you named "goblin" |
-| `Cheer300 (whisper) hello` | Whispered |
-| `Cheer300 (goblin) (angry) hello` | Both |
+`Cheer300 [goblin] give me your gold [king] never`
 
-Each voice can have its own bits price. Styles: angry, cheerful, crying, excited, hopeful, laughing, sad, sarcastic, shouting, singing, terrified, unfriendly, whispering, random. ElevenLabs v3 and v4 act them out, other ElevenLabs models and Windows voices only hint at them, and Speaker.bot voices don't have them.
+You decide the key words. On the dashboard, open **Voices**, click a voice and fill in **Key words**, separated by commas, like `goblin, evil goblin`. Click **Add a voice** for more. A new voice starts with its own name as its key word.
+
+- Text before the first key word uses your normal voice for cheers.
+- Capital letters don't matter. Key words you haven't set up are left out, not read aloud. Viewers never see the key words on stream.
+- If a voice has its own picture, it appears when that voice takes over.
+- **Bits needed** makes a voice cost more. Under that amount, its text is read in your normal voice.
+- One cheer can switch up to 11 times.
+
+Styles work the same way: `[whisper] hello` or `[goblin] [angry] hello`. They are angry, cheerful, crying, excited, hopeful, laughing, sad, sarcastic, shouting, singing, terrified, unfriendly, whispering and random. ElevenLabs v3 and v4 act them out, other ElevenLabs models and Windows voices only hint at them, and Speaker.bot voices don't have them.
+
+To always use the voice you picked, turn off **Let viewers switch voices with [key words]**.
 
 ## Custom voices
 

@@ -5,11 +5,11 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fillTemplate } from '../public/template.js';
-import { cleanVoiceName, Config, hasStarterName, MAX_VOICES, newVoice } from './config.js';
+import { cleanPhrases, cleanVoiceName, Config, hasStarterName, MAX_VOICES, newVoice } from './config.js';
 import { ElevenLabs, FALLBACK_MODELS, supportsTags } from './elevenlabs.js';
 import { Obs } from './obs.js';
 import { SpeakerBot } from './speakerbot.js';
-import { containsBlockedWord, estimateSpeechMs, prepareMessage, resolveStyle, stripTags, STYLES } from './text.js';
+import { cleanPhrase, containsBlockedWord, estimateSpeechMs, isSpeakable, prepareMessage, resolveStyle, splitAtKeyWords, stripTags, STYLES } from './text.js';
 import { normalizeChannel, TwitchChat } from './twitch.js';
 import { WindowsVoices } from './windows-voices.js';
 
@@ -126,7 +126,7 @@ export class App {
   state() {
     const { elevenlabs, obs, voices, ...settings } = this.config.values;
     const key = elevenlabs.apiKey;
-    const brief = ({ id, name, bits, text, note }) => ({ id, name, bits, text: stripTags(text), note });
+    const brief = ({ id, name, bits, text, note }) => ({ id, name, bits, text, note });
     return {
       pageVersion: this.pageVersion,
       settings: {
@@ -181,17 +181,15 @@ export class App {
     const { cheers, filters, voices } = this.config.values;
     if (!message.bits || message.fromOtherChannel || filters.blockedUsers.includes(message.login)) return;
 
-    const ready = prepareMessage(message.text, {
+    const text = prepareMessage(message.text, {
       bits: message.bits,
       emotes: message.emotes,
       stripEmotes: filters.stripEmotes,
       maxLength: cheers.maxLength,
       allowTags: filters.allowTags,
-      directions: cheers.viewersChoose,
-      voiceNames: voices.map((voice) => voice.name),
+      voices: cheers.keyWords ? voices : null,
     });
-    if (!ready.text && !cheers.showEmpty) return; // bits without a message
-    const chosen = voices.find((voice) => voice.name === ready.voice && message.bits >= voice.minBits);
+    if (!text && !cheers.showEmpty) return; // bits without a message
 
     const cheer = {
       id: randomUUID(),
@@ -199,12 +197,10 @@ export class App {
       login: message.login,
       name: message.name,
       bits: message.bits,
-      text: ready.text,
-      voiceId: chosen?.id ?? 0, // 0 = whichever voice is picked when its turn comes
-      style: ready.style ?? '',
+      text, // still has its [key words], which are looked up when it's read
       note: '',
     };
-    if ([message.text, ready.text, message.name].some((text) => containsBlockedWord(text, filters.blockedWords))) cheer.note = 'Not read: blocked word';
+    if ([message.text, stripTags(text), message.name].some((words) => containsBlockedWord(words, filters.blockedWords))) cheer.note = 'Not read: blocked word';
     else if (message.bits < cheers.minBits) cheer.note = `Not read: under ${cheers.minBits.toLocaleString('en-US')} bits`;
     else if (!cheers.on) cheer.note = 'Not read: TTS was off';
 
@@ -230,6 +226,7 @@ export class App {
   }
 
   #dropWhere(test) {
+    for (const item of this.queue) if (test(item)) this.#forgetSound(item);
     this.queue = this.queue.filter((item) => !test(item));
     if (this.current && test(this.current)) this.#cutOff();
     this.publish();
@@ -239,7 +236,7 @@ export class App {
   #cutOff() {
     const item = this.current;
     if (!item) return;
-    if (item.job?.speakerBot) this.speakerbot.stop();
+    if (item.job?.parts.some((part) => part.speakerBot)) this.speakerbot.stop();
     this.#finish(item, true);
   }
 
@@ -251,8 +248,8 @@ export class App {
   }
 
   #needsPage(item) {
-    const { provider } = this.#voiceFor(item).voice;
-    return !(provider === 'speakerbot' && this.speakerbot.connected) && !this.#findPlayer();
+    const parts = item.job?.parts ?? this.#split(item);
+    return parts.some(({ voice }) => !(voice.voice.provider === 'speakerbot' && this.speakerbot.connected)) && !this.#findPlayer();
   }
 
   #pump() {
@@ -263,107 +260,173 @@ export class App {
     this.#speak(this.current);
   }
 
-  #voiceFor(item) {
+  /** The voice for everything outside a [key word]. */
+  #mainVoice(item) {
     const { cheers, voices } = this.config.values;
-    if (item.job) return item.job.voice;
     const wanted = item.voiceId || cheers.voiceId || (item.randomId ??= voices[Math.floor(Math.random() * voices.length)].id);
     return voices.find((voice) => voice.id === wanted) ?? voices[0];
+  }
+
+  /** What to say, cut into the parts said by different voices. `from` is how far into the message each one starts, 0 to 1. */
+  #split(item) {
+    const { cheers, filters, voices } = this.config.values;
+    const mainVoice = this.#mainVoice(item);
+    const useKeyWords = cheers.keyWords && !item.say;
+    const message = splitAtKeyWords(item.text, useKeyWords ? voices : null).map((part, index) => ({
+      text: (index ? ' ' : '') + (filters.allowTags ? part.text : stripTags(part.text)),
+      style: part.style,
+      voice: part.voice && item.bits >= part.voice.minBits ? part.voice : mainVoice,
+      length: stripTags(part.text).length + 1,
+      fromViewer: true,
+    }));
+    const total = message.reduce((sum, part) => sum + part.length, 0);
+    let at = 0;
+    for (const part of message) {
+      part.from = at / total;
+      at += part.length;
+    }
+    // Anything the streamer added around {message} is said by the main voice.
+    const template = item.say ? '{message}' : cheers.spoken;
+    const around = fillTemplate(template, { name: item.name, bits: item.bits, message: '\0' }).split('\0');
+    const said = around.flatMap((text, index) => [{ text, style: '', voice: mainVoice, from: index ? 1 : 0 }, ...(index < around.length - 1 ? message : [])]);
+
+    const parts = [];
+    for (const { voice, style, text, from, fromViewer = false } of said) {
+      if (!text.trim()) continue;
+      const last = parts.at(-1);
+      if (last?.voice === voice && last.style === style) {
+        last.text += text;
+        last.fromViewer ||= fromViewer;
+      } else {
+        parts.push({ voice, style, text, from, fromViewer });
+      }
+    }
+    const worthSaying = parts.filter(({ text, fromViewer }) => (fromViewer ? isSpeakable(text) : /[\p{L}\p{N}]/u.test(text)));
+    return worthSaying.length ? worthSaying : [{ voice: mainVoice, style: '', text: '', from: 0 }];
   }
 
   /** Starts making the sound. The next message in line is made early so there's no long gap. */
   #prepare(item) {
     if (item.job) return item.job;
-    const { cheers, elevenlabs } = this.config.values;
-    const voice = this.#voiceFor(item);
-    const actsOutTags = voice.voice.provider === 'elevenlabs' && supportsTags(elevenlabs.model);
-    const job = { voice, audio: null, speakerBot: false, problem: '', speed: 1, pitch: 1 };
-    const spoken = item.say ?? fillTemplate(cheers.spoken, { name: item.name, bits: item.bits, message: item.text });
-    job.spoken = actsOutTags ? spoken : stripTags(spoken);
-    job.ready = this.#makeSound(job, item.style || resolveStyle(voice.style) || '');
+    const { elevenlabs } = this.config.values;
+    const job = { over: false, elevenLabsDown: null, parts: this.#split(item) };
     item.job = job;
+    let before = null;
+    for (const part of job.parts) {
+      const actsOutTags = part.voice.voice.provider === 'elevenlabs' && supportsTags(elevenlabs.model);
+      const spoken = actsOutTags ? part.text.trim() : stripTags(part.text);
+      Object.assign(part, { spoken, style: part.style || resolveStyle(part.voice.style) || '', audio: null, speakerBot: false, problem: '', speed: 1, pitch: 1 });
+      // One at a time, because ElevenLabs limits how many can be made at once.
+      part.ready = before ? before.then(() => job.over || this.#makeSound(part, job)) : this.#makeSound(part, job);
+      before = part.ready;
+    }
     return job;
   }
 
-  async #makeSound(job, style) {
-    const { voice, speed, pitch } = job.voice;
-    const plain = stripTags(job.spoken);
+  /** Stops making a message that won't be read, so it doesn't use up credits. */
+  #forgetSound(item) {
+    if (item.job) item.job.over = true;
+    item.job = null;
+  }
+
+  async #makeSound(part, job) {
+    const { voice, speed, pitch } = part.voice;
+    const plain = stripTags(part.spoken);
     if (!plain) return; // nothing to say, so it's only shown
     try {
       if (voice.provider === 'speakerbot') {
         if (!this.speakerbot.connected) throw new Error("Speaker.bot isn't connected.");
-        job.speakerBot = true;
+        part.speakerBot = true;
         return;
       }
       if (voice.provider === 'elevenlabs') {
         const { apiKey, model } = this.config.values.elevenlabs;
         if (!apiKey) throw new Error('Add your ElevenLabs API key in Setup to use that voice.');
-        job.audio = await this.eleven.speak({ apiKey, voiceId: voice.id, text: job.spoken, style, model });
-        Object.assign(job, { speed, pitch }); // the page does these, since not every model can
+        if (job.elevenLabsDown) throw job.elevenLabsDown;
+        part.audio = await this.eleven.speak({ apiKey, voiceId: voice.id, text: part.spoken, style: part.style, model });
+        Object.assign(part, { speed, pitch }); // the page does these, since not every model can
         this.#refreshCreditsSoon();
         return;
       }
     } catch (error) {
-      job.problem = error.message;
+      part.problem = error.message;
+      // Not just this voice, so don't make viewers wait for the other parts to fail too.
+      if (['network', 'credits', 'key', 'busy'].includes(error.code)) job.elevenLabsDown = error;
     }
     try {
-      const mood = STYLES[style];
+      const mood = STYLES[part.style];
       const voiceId = voice.provider === 'windows' ? voice.id : '';
-      job.audio = await this.windows.speak({ voiceId, text: plain, rate: speed * (mood?.rate ?? 1), pitch: pitch * (mood?.pitch ?? 1) });
-      if (job.problem) job.problem += ' Used a Windows voice instead.';
+      part.audio = await this.windows.speak({ voiceId, text: plain, rate: speed * (mood?.rate ?? 1), pitch: pitch * (mood?.pitch ?? 1) });
+      if (part.problem) part.problem += ' Used a Windows voice instead.';
     } catch (error) {
-      job.problem = `${job.problem} ${error.message} Showed the message without reading it.`.trim();
+      part.problem = `${part.problem} ${error.message} Showed the message without reading it.`.trim();
     }
   }
 
-  /** The voice changed, so anything made early for the queue is out of date. */
+  /** Something about the voices changed, so anything made early for the queue is out of date. */
   #remakeQueue() {
-    for (const item of this.queue) item.job = null;
+    for (const item of this.queue) this.#forgetSound(item);
     if (this.current && this.queue.length) this.#prepare(this.queue[0]);
   }
 
   async #speak(item) {
-    let job = this.#prepare(item);
-    await job.ready;
-    if (job.speakerBot && !this.speakerbot.connected && this.current === item) {
-      item.job = null; // Speaker.bot closed since this was prepared
-      job = this.#prepare(item);
-      await job.ready;
-    }
+    const job = this.#prepare(item);
+    const [first] = job.parts;
+    await this.#soundOf(first, job);
     if (this.current !== item) return;
-    const player = this.#findPlayer();
-    if (job.audio && !player) {
+    item.playerId = this.#findPlayer();
+    if (first.audio && !item.playerId) {
       // The page closed while the voice was being made: put it back and wait.
       this.current = null;
       this.queue.unshift(item);
       return this.publish();
     }
-    if (job.problem) this.#note(job.problem, 'error');
     if (this.queue.length) this.#prepare(this.queue[0]);
+    this.#sayPart(item, 0);
+  }
+
+  async #soundOf(part, job) {
+    await part.ready;
+    if (!part.speakerBot || this.speakerbot.connected) return;
+    part.speakerBot = false; // Speaker.bot closed since this was prepared
+    await this.#makeSound(part, job);
+  }
+
+  /** The first part also shows the message. The others only change the voice and its picture. */
+  #sayPart(item, index) {
+    const { parts } = item.job;
+    const part = parts[index];
+    if (part.problem) this.#note(part.problem, 'error');
 
     const { look } = this.config.values;
-    const soundMs = { none: 0, ding: DING_MS, custom: look.soundFile ? look.soundMs : 0 }[look.sound];
-    const talkMs = estimateSpeechMs(job.spoken);
-    item.playerId = player;
+    const soundMs = index ? 0 : { none: 0, ding: DING_MS, custom: look.soundFile ? look.soundMs : 0 }[look.sound];
+    const talkMs = estimateSpeechMs(part.spoken);
+    item.part = index;
+    if (part.audio) item.playerId ??= this.#findPlayer();
     for (const [id, client] of this.clients) {
-      client.send('speak', {
+      client.send(index ? 'part' : 'speak', {
         id: item.id,
+        part: index,
         name: item.name,
         bits: item.bits,
         title: item.title ?? null,
         text: stripTags(item.text),
-        image: job.voice.image,
-        play: id === player,
-        audioUrl: job.audio ? `/audio/${item.id}` : '',
-        speed: job.speed,
-        pitch: job.pitch,
-        effect: job.voice.effect,
-        volume: job.voice.volume,
+        image: part.voice.image,
+        play: id === item.playerId,
+        audioUrl: part.audio ? `/audio/${item.id}/${index}` : '',
+        speed: part.speed,
+        pitch: part.pitch,
+        effect: part.voice.effect,
+        volume: part.voice.volume,
         soundMs,
         talkMs,
-        talking: job.speakerBot,
+        talking: part.speakerBot,
+        from: part.from,
+        to: parts[index + 1]?.from ?? 1,
+        last: index === parts.length - 1,
       });
     }
-    if (job.audio) {
+    if (part.audio && item.playerId) {
       item.timer = setTimeout(() => {
         this.#note("A message didn't start playing, so it was skipped.", 'error');
         this.#finish(item);
@@ -372,32 +435,45 @@ export class App {
     }
     // Nothing reports back when Speaker.bot is done, so go by the length of the message.
     item.timer = setTimeout(() => {
-      if (job.speakerBot && !this.muted && this.speakerbot.connected) this.speakerbot.speak(job.voice.voice.id, job.spoken);
-      item.timer = setTimeout(() => this.#finish(item), talkMs);
+      if (part.speakerBot && !this.muted && this.speakerbot.connected) this.speakerbot.speak(part.voice.voice.id, part.spoken);
+      item.timer = setTimeout(() => this.#partDone(item, index), talkMs);
     }, soundMs);
   }
 
-  audioFor(id) {
-    return this.current?.id === id ? this.current.job?.audio : null;
+  async #partDone(item, index) {
+    if (this.current !== item || item.part !== index) return;
+    clearTimeout(item.timer);
+    item.part = -1; // between parts
+    const next = item.job.parts[index + 1];
+    if (!next) return this.#finish(item);
+    await this.#soundOf(next, item.job);
+    if (this.current === item) this.#sayPart(item, index + 1);
+  }
+
+  /** path: "<message id>/<part>" */
+  audioFor(path) {
+    const [id, index] = path.split('/');
+    return this.current?.id === id ? this.current.job?.parts[Number(index)]?.audio : null;
   }
 
   /** Reports from the page that is playing the sound. */
-  playback(clientId, { id, event, durationMs, error }) {
+  playback(clientId, { id, part = 0, event, durationMs, error }) {
     const item = this.current;
-    if (!item || item.id !== id || item.playerId !== clientId || !item.job.audio) return;
+    if (!item || item.id !== id || item.playerId !== clientId || item.part !== part || !item.job.parts[part].audio) return;
     if (event === 'started') {
       clearTimeout(item.timer);
       const expected = Number.isFinite(durationMs) ? Math.min(durationMs, 600_000) + 3000 : 60_000;
-      item.timer = setTimeout(() => this.#finish(item), expected);
+      item.timer = setTimeout(() => this.#partDone(item, part), expected);
     } else if (event === 'finished') {
       if (error) this.#note(`Couldn't play that message: ${String(error).slice(0, 120)}`, 'error');
-      this.#finish(item);
+      this.#partDone(item, part);
     }
   }
 
   #finish(item, cut = false) {
     if (this.current !== item) return;
     clearTimeout(item.timer);
+    if (item.job) item.job.over = true;
     this.current = null;
     this.#broadcast('end', { id: item.id, cut });
     this.publish();
@@ -482,13 +558,24 @@ export class App {
 
   #giveVoice(voice, provider, { id, name }) {
     voice.voice = { provider, id };
-    // "Rachel - calm narrator" -> "rachel", so viewers can type (rachel).
-    const word = cleanVoiceName(name.split(/ [-–—|(]/)[0].replace(/[^\p{L}\p{N}_-]/gu, '').slice(0, 24));
-    if (word && hasStarterName(voice) && !this.#nameTaken(word, voice)) voice.name = word;
+    // "Rachel - calm narrator" -> "Rachel", with the key word [rachel].
+    const label = cleanVoiceName(name.split(/ [-–—|(]/)[0]);
+    if (label && hasStarterName(voice) && !this.#nameTaken(label, voice)) this.#rename(voice, label);
+  }
+
+  /** The key word follows the name until the streamer picks their own. */
+  #rename(voice, name) {
+    const [before, after] = [voice.name, name].map(cleanPhrase);
+    voice.name = name;
+    if (voice.phrases.length === 1 && voice.phrases[0] === before && after && !this.#phraseOwner(after, voice)) voice.phrases = [after];
   }
 
   #nameTaken(name, except) {
-    return this.config.values.voices.some((voice) => voice !== except && voice.name === name);
+    return this.config.values.voices.some((voice) => voice !== except && voice.name.toLowerCase() === name.toLowerCase());
+  }
+
+  #phraseOwner(phrase, except) {
+    return this.config.values.voices.find((voice) => voice !== except && voice.phrases.includes(phrase));
   }
 
   // ---------------------------------------------------------------- OBS
@@ -515,15 +602,23 @@ export class App {
   }
 
   actions = {
-    updateVoice: ({ voiceId, patch }) => {
+    updateVoice: ({ voiceId, patch: changes }) => {
+      const patch = changes ?? {};
       const voice = this.#voice(voiceId);
-      const name = cleanVoiceName(patch?.name);
-      if (name && this.#nameTaken(name, voice)) throw new UserError(`Another voice is already called ${name}.`);
-      const { image, ...allowed } = patch ?? {}; // images only change through an upload or removeFile
-      const rejected = this.config.updateVoice(voice, allowed);
-      if (['voice', 'style', 'speed', 'pitch'].some((key) => key in allowed)) this.#remakeQueue();
+      const { image, name, ...allowed } = patch; // images only change through an upload or removeFile
+      if (name !== undefined) {
+        const label = cleanVoiceName(name);
+        if (!label) throw new UserError('Type a name for this voice.');
+        if (this.#nameTaken(label, voice)) throw new UserError(`Another voice is already called ${label}.`);
+        this.#rename(voice, label);
+      }
+      for (const phrase of cleanPhrases(allowed.phrases) ?? []) {
+        const owner = this.#phraseOwner(phrase, voice);
+        if (owner) throw new UserError(`[${phrase}] already switches to ${owner.name}. Each key word can only have one voice.`);
+      }
+      this.config.updateVoice(voice, allowed);
+      if (['name', 'voice', 'phrases', 'minBits', 'style', 'speed', 'pitch'].some((key) => key in patch)) this.#remakeQueue();
       this.publish();
-      if (rejected.includes('name')) throw new UserError("Names must be one word, and can't be a style like angry or whisper.");
     },
     addVoice: () => {
       const { voices } = this.config.values;
@@ -532,6 +627,7 @@ export class App {
       while (voices.some((voice) => voice.id === id)) id++;
       const voice = newVoice(id);
       while (this.#nameTaken(voice.name, voice)) voice.name += '2';
+      voice.phrases = voice.phrases.filter((phrase) => !this.#phraseOwner(phrase, voice));
       // Offer a voice nobody is using yet, when there is one.
       const inUse = new Set(voices.map((v) => v.voice.id));
       const pick = (provider, list) => {
@@ -560,7 +656,7 @@ export class App {
     testVoice: ({ voiceId }) => {
       const { id, name } = this.#voice(voiceId);
       const say = 'Thanks for the bits! This is my voice.';
-      this.#enqueue({ messageId: '', login: '', name, title: name, bits: 0, text: say, say, voiceId: id, style: '' });
+      this.#enqueue({ messageId: '', login: '', name, title: name, bits: 0, text: say, say, voiceId: id });
     },
     testCheer: ({ name, bits, text }) => {
       const login = normalizeChannel(name);
@@ -582,7 +678,7 @@ export class App {
       if (!item) throw new UserError("That cheer isn't waiting any more.");
       if (typeof text !== 'string' || !text.trim()) throw new UserError('Type a message, or remove the cheer instead.');
       item.text = text.trim().slice(0, 500);
-      item.job = null;
+      this.#forgetSound(item);
       if (this.current && this.queue[0] === item) this.#prepare(item);
       this.publish();
     },
@@ -596,7 +692,7 @@ export class App {
     },
     setMuted: ({ muted }) => {
       this.muted = Boolean(muted);
-      if (this.muted && this.current?.job?.speakerBot) this.speakerbot.stop();
+      if (this.muted && this.current?.job?.parts.some((part) => part.speakerBot)) this.speakerbot.stop();
       this.publish();
     },
     updateSettings: ({ patch }) => this.#updateSettings(patch),
@@ -669,7 +765,7 @@ export class App {
       this.twitch.connect(after.channel);
     }
     if (after.elevenlabs.apiKey !== before.elevenlabs.apiKey) this.refreshElevenLabs({ assign: true });
-    if (changed((c) => [c.elevenlabs, c.cheers.voiceId, c.cheers.spoken])) this.#remakeQueue();
+    if (changed((c) => [c.elevenlabs, c.cheers.voiceId, c.cheers.spoken, c.cheers.keyWords])) this.#remakeQueue();
     if (changed((c) => c.speakerbot)) {
       if (after.speakerbot.url !== before.speakerbot.url || !after.speakerbot.aliases.length || !before.speakerbot.aliases.length) {
         this.#connectSpeakerBot();

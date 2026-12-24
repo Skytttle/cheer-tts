@@ -155,7 +155,7 @@ function connectEffect(context, effect, source, target, made) {
 // ------------------------------------------------------------------ the connection
 
 /**
- * handlers: onState(state), onSpeak(event), onEnd(event), onOnline(boolean), onReady(boolean)
+ * handlers: onState(state), onSpeak(event), onPart(event), onEnd(event), onOnline(boolean), onReady(boolean)
  */
 export function connect(role, handlers) {
   const clientId = crypto.randomUUID();
@@ -183,7 +183,7 @@ export function connect(role, handlers) {
   context.addEventListener('statechange', reportReady);
   for (const type of ['pointerup', 'keydown']) addEventListener(type, unlock);
 
-  const report = (id, event, extra = {}) => post('/api/playback', { clientId, id, event, ...extra }).catch(() => {});
+  const report = ({ id, part }, event, extra = {}) => post('/api/playback', { clientId, id, part, event, ...extra }).catch(() => {});
 
   async function load(url) {
     const response = await fetch(url);
@@ -234,8 +234,10 @@ export function connect(role, handlers) {
     if (!buffer) return;
     const playing = playBuffer(buffer, { at: now + event.soundMs / 1000, volume: event.volume, rate: event.pitch, effect: event.effect });
     mine.stops.push(playing.stop);
-    playing.source.onended = () => setTimeout(() => entry === mine && report(event.id, 'finished'), playing.tail);
-    report(event.id, 'started', { durationMs: event.soundMs + voiceMs + playing.tail });
+    const tail = event.last ? playing.tail : 0; // the next voice can start while an echo fades
+    const finished = () => entry === mine && report(event, 'finished');
+    playing.source.onended = () => (tail ? setTimeout(finished, tail) : finished());
+    report(event, 'started', { durationMs: event.soundMs + voiceMs + tail });
   }
 
   function end() {
@@ -262,15 +264,26 @@ export function connect(role, handlers) {
     master.gain.value = state.muted ? 0 : state.settings.audio.volume;
     handlers.onState?.(state);
   });
+  /** Says one part of a message. Each [key word] starts another part. */
+  function say(event) {
+    const mine = entry;
+    Object.assign(mine, { talking: event.talking, startedAt: Infinity, durationMs: 1, envelope: null, rate: 1, from: event.from, to: event.to });
+    perform(event, mine).catch((error) => {
+      if (event.play && event.audioUrl) report(event, 'finished', { error: error.message });
+    });
+  }
   events.addEventListener('speak', (message) => {
     const event = JSON.parse(message.data);
     end();
-    const mine = { id: event.id, talking: event.talking, startedAt: Infinity, durationMs: 1, envelope: null, rate: 1, stops: [] };
-    entry = mine;
+    entry = { id: event.id, stops: [] };
     handlers.onSpeak?.(event);
-    perform(event, mine).catch((error) => {
-      if (event.play && event.audioUrl) report(event.id, 'finished', { error: error.message });
-    });
+    say(event);
+  });
+  events.addEventListener('part', (message) => {
+    const event = JSON.parse(message.data);
+    if (entry?.id !== event.id) return; // this page opened partway through
+    handlers.onPart?.(event);
+    say(event);
   });
   events.addEventListener('end', (message) => {
     const event = JSON.parse(message.data);
@@ -281,12 +294,12 @@ export function connect(role, handlers) {
   return {
     /** How long a sound file is, or an error if it can't be played. */
     measure: async (file) => (await context.decodeAudioData(await file.arrayBuffer())).duration * 1000,
-    /** level: how loud the voice is right now, 0 to 1. progress: how much has been said, 0 to 1. */
+    /** level: how loud the voice is right now, 0 to 1. progress: how much of the message has been said, 0 to 1. */
     now() {
       if (!entry) return { level: 0, progress: 1 };
       const elapsed = performance.now() - entry.startedAt;
-      if (!(elapsed >= 0)) return { level: 0, progress: 0 };
-      const progress = Math.min(1, elapsed / entry.durationMs);
+      if (!(elapsed >= 0)) return { level: 0, progress: entry.from };
+      const progress = entry.from + (entry.to - entry.from) * Math.min(1, elapsed / entry.durationMs);
       if (entry.envelope) return { level: entry.envelope[Math.floor((elapsed * entry.rate) / FRAME_MS)] ?? 0, progress };
       return { level: entry.talking ? pretendLevel(elapsed) : 0, progress };
     },
